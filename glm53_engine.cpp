@@ -607,7 +607,9 @@ struct Glm53Engine {
   std::vector<int> exp_b70_slot;   // [12096] -> B70 slot index or -1
   std::vector<int> b70_slot_gid;   // [total_b70_slots] -> global expert id or -1
   std::vector<uint8_t> b70_slot_ref; // [total_b70_slots] -> 2-bit CLOCK counter (0..3)
+  int b70_core_end   = N_STAGE_B70;  // protected top-75% static-prior core (never evicted by dyn_promo!)
   int b70_clock_hand = N_STAGE_B70;
+  int pf_lent_start  = -1;           // first lent tail slot during elastic T > 2048 prefill (restored on release!)
   struct PromoState {
     int gid = -1;
     int ram_slot = -1;
@@ -700,8 +702,8 @@ struct Glm53Engine {
   int pf_use_x4      = 1;     // 0=never, 1=auto (T>=2048), 2=always xport4 over USB4
   int mtp_mode       = 0;     // bit0=swap_eh, bit1=raw_pre_final_norm, bit2=raw_pre_shared_norm
   int mtp_debug      = 0;     // print draft vs verify tokens for debugging
-  int dyn_promo      = 1;     // dynamic exclusive CLOCK promotion from RAM SLRU -> B70 hidden behind NVMe misses!
-  int promo_min_hits = 4;     // min RAM SLRU hits before promoting to full B70 (avoids churn)
+  int dyn_promo      = 1;     // dynamic exclusive CLOCK promotion from RAM SLRU -> B70 tail (protects top-75% core prior!)
+  int promo_min_hits = 12;    // min RAM SLRU hits before promoting into bottom-25% B70 tail (zero churn!)
   int layer_prefetch = 1;     // Layer-Ahead Router Prefetch (L+1 router on L's x_norm -> async NVMe into nvme_ring!)
   int pf_ahead_max   = 1;     // surgical top-1 L+1 miss prefetch (fits in ~3.5ms idle SSD window!)
   int pf_scale_m     = 0;     // keep surgical top-1 prefetch even at M>=3 (proven faster than pf=2 on 2.23 GB/s SSD!)
@@ -1332,6 +1334,8 @@ struct Glm53Engine {
     exp_b70_slot.assign(N_MAIN_EXP, -1);
     b70_slot_gid.assign(total_b70_slots, -1);
     b70_slot_ref.assign(total_b70_slots, 0);
+    b70_core_end   = N_STAGE_B70 + (n_b70_experts * 3) / 4;
+    b70_clock_hand = b70_core_end;
     router_tot_counts.assign(N_MAIN_EXP, 0);
     {
       double th0 = now_ms();
@@ -1350,7 +1354,7 @@ struct Glm53Engine {
           int bsl = N_STAGE_B70 + i0 + j;
           exp_b70_slot[(size_t)gid] = bsl;
           b70_slot_gid[(size_t)bsl] = gid;
-          b70_slot_ref[(size_t)bsl] = 1;
+          b70_slot_ref[(size_t)bsl] = 3;
           memcpy(b70_sc_host.data() + (size_t)(i0 + j) * 18432ULL,
                  host_scales + (size_t)gid * 18432ULL, SC_BYTES_PER_EXP);
           enqueue_expert_trellis_reqs(gid, wave_buf[buf_idx].data() + (size_t)j * TR_SLOT_BYTES, false, reqs);
@@ -1927,6 +1931,7 @@ struct Glm53Engine {
       pf_mhc_post     = pf_small_mhc_post;
       pf_mhc_comb     = pf_small_mhc_comb;
       b70_active_end  = total_b70_slots;
+      pf_lent_start   = -1;
       return;
     }
     auto al256 = [](uint64_t x) { return (x + 255ULL) & ~255ULL; };
@@ -1956,7 +1961,10 @@ struct Glm53Engine {
     }
     if (promo.gid >= 0) promo.gid = -1;
     b70_active_end = lend_start;
-    if (b70_clock_hand >= b70_active_end) b70_clock_hand = N_STAGE_B70;
+    pf_lent_start  = lend_start;
+    if (b70_clock_hand < b70_core_end || b70_clock_hand >= b70_active_end) {
+      b70_clock_hand = std::min(b70_core_end, b70_active_end);
+    }
 
     uint64_t base = b70_tr_pool + (uint64_t)lend_start * TR_SLOT_BYTES;
     pf_streams_bf16 = base; base += s0;
@@ -1983,6 +1991,82 @@ struct Glm53Engine {
     pf_mhc_post     = pf_small_mhc_post;
     pf_mhc_comb     = pf_small_mhc_comb;
     b70_active_end  = total_b70_slots;
+
+    // Immediately restore lent tail prior experts back into B70 VRAM using double-buffered NVMe || USB4
+    // (reuses nvme_ring with ZERO extra RAM allocation; ~14 s after a 93K prefill so decode stays at 100% B70 capacity!)
+    int ls = pf_lent_start;
+    pf_lent_start = -1;
+    if (ls >= N_STAGE_B70 && ls < total_b70_slots && nvme_ring && !prior.empty()) {
+      double tr0 = now_ms();
+      std::vector<std::pair<int, int>> todo; // (bsl, gid)
+      todo.reserve((size_t)(total_b70_slots - ls));
+      int p_cursor = ls - N_STAGE_B70;
+      for (int s = ls; s < total_b70_slots; ++s) {
+        if (b70_slot_gid[(size_t)s] >= 0) continue;
+        while (p_cursor < N_MAIN_EXP && exp_b70_slot[(size_t)prior[(size_t)p_cursor]] >= 0) p_cursor++;
+        if (p_cursor >= N_MAIN_EXP) break;
+        int gid = (int)prior[(size_t)p_cursor++];
+        todo.push_back({s, gid});
+      }
+      if (!todo.empty()) {
+        for (int i = 0; i < NVME_RING_SLOTS; ++i) pf_ring_gid[i] = -1;
+        constexpr int HALF = NVME_RING_SLOTS / 2;
+        std::vector<uint16_t> sc_buf(todo.size() * 18432ULL);
+        auto prep_restore_wave = [&](size_t i0, int half_idx, std::vector<NvmeReq> &reqs) {
+          size_t wn = std::min<size_t>(HALF, todo.size() - i0);
+          reqs.clear();
+          reqs.reserve(wn * 3);
+          for (size_t j = 0; j < wn; ++j) {
+            int bsl = todo[i0 + j].first;
+            int gid = todo[i0 + j].second;
+            exp_b70_slot[(size_t)gid] = bsl;
+            b70_slot_gid[(size_t)bsl] = gid;
+            b70_slot_ref[(size_t)bsl] = 3;
+            memcpy(sc_buf.data() + (i0 + j) * 18432ULL, host_scales + (size_t)gid * 18432ULL, SC_BYTES_PER_EXP);
+            uint8_t *dst = nvme_ring + (size_t)(half_idx * HALF + (int)j) * TR_SLOT_BYTES;
+            int rsl = lru.contains(gid);
+            if (rsl >= 0) {
+              memcpy(dst, lru.arena + (size_t)rsl * TR_SLOT_BYTES, TR_SLOT_BYTES);
+              lru.evict_gid(gid);
+            } else {
+              enqueue_expert_trellis_reqs(gid, dst, false, reqs);
+            }
+          }
+        };
+        std::vector<NvmeReq> reqs;
+        prep_restore_wave(0, 0, reqs);
+        if (!reqs.empty()) nvme_pool.read_batch(reqs);
+        for (size_t i0 = 0, w = 0; i0 < todo.size(); i0 += HALF, ++w) {
+          int cur = (int)(w & 1), nxt = cur ^ 1;
+          size_t wn = std::min<size_t>(HALF, todo.size() - i0);
+          bool has_nxt = (i0 + HALF < todo.size());
+          bool nxt_io = false;
+          if (has_nxt) {
+            prep_restore_wave(i0 + HALF, nxt, reqs);
+            if (!reqs.empty()) { nvme_pool.start_async(reqs); nxt_io = true; }
+          }
+          for (size_t j = 0; j < wn; ++j) {
+            int bsl = todo[i0 + j].first;
+            b70_h2d_fast_nowait(b70, b70_tr_pool + (uint64_t)bsl * TR_SLOT_BYTES,
+                                nvme_ring + (size_t)(cur * HALF + (int)j) * TR_SLOT_BYTES, TR_SLOT_BYTES);
+          }
+          if (nxt_io) nvme_pool.wait_async();
+        }
+        // Upload restored scales (wait on the final one so all FIFO-ordered H2D copies have completed!)
+        for (size_t j = 0; j < todo.size(); ++j) {
+          int bsl = todo[j].first;
+          if (j + 1 == todo.size()) {
+            b70_h2d_fast(b70, b70_sc_pool + (uint64_t)bsl * SC_BYTES_PER_EXP,
+                         sc_buf.data() + j * 18432ULL, SC_BYTES_PER_EXP);
+          } else {
+            b70_h2d_fast_nowait(b70, b70_sc_pool + (uint64_t)bsl * SC_BYTES_PER_EXP,
+                                sc_buf.data() + j * 18432ULL, SC_BYTES_PER_EXP);
+          }
+        }
+        fprintf(stderr, "glm53: restored %zu lent tail B70 experts in %.1f s (B70 back at %d hot)\n",
+                todo.size(), (now_ms() - tr0) / 1000.0, n_b70_experts);
+      }
+    }
   }
 
   // =========================================================================
@@ -2396,12 +2480,14 @@ struct Glm53Engine {
           }
           if (best_gid >= 0) {
             int target_bsl = empty_bsl;
-            if (target_bsl < 0) {
-              // Run 2-bit CLOCK hand across [N_STAGE_B70 .. b70_active_end - 1], skipping slots used this layer
-              int span = b70_active_end - N_STAGE_B70;
+            if (target_bsl < 0 && b70_active_end > b70_core_end) {
+              // Run 2-bit CLOCK hand ONLY across bottom-25% elastic tail [b70_core_end .. b70_active_end - 1]!
+              // Protects the top-75% static-prior core from ever being evicted by single-prompt bursts!
+              int span = b70_active_end - b70_core_end;
+              if (b70_clock_hand < b70_core_end || b70_clock_hand >= b70_active_end) b70_clock_hand = b70_core_end;
               for (int step = 0; step < span * 4 && target_bsl < 0; ++step) {
                 int s = b70_clock_hand;
-                b70_clock_hand = (s + 1 < b70_active_end) ? (s + 1) : N_STAGE_B70;
+                b70_clock_hand = (s + 1 < b70_active_end) ? (s + 1) : b70_core_end;
                 bool in_use = false;
                 for (const auto &bp : b70_picks) if (bp.b70_sl == s) { in_use = true; break; }
                 if (in_use) continue;
