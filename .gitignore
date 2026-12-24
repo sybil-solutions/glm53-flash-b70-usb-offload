@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.dylib
+*.so
+*.o
+glm53_manifest.bin
+.venv/
+.DS_Store
+*.log
+*.pid
+ref_score*.json

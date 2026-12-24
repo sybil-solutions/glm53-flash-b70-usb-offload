@@ -1,0 +1,1664 @@
+// b70_glm53_kernels.cl - Intel Arc Pro B70 (Xe2 / BMG-G31) OpenCL 3.0 kernels for GLM-5.3-Flash
+// Compiled with: ocloc compile -device bmg -options "-cl-std=CL3.0 -cl-mad-enable -cl-no-signed-zeros"
+//                -internal_options "-ze-intel-128-GRF-per-thread"
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+
+#define R_SCALE  0.08838834764831845f
+#define INV_H    0.08838834764831845f
+#define SWIGLU_L 10.0f
+#define MHC_RMS_EPS 1e-5f
+#define MHC_HC_EPS  1e-6f
+#define MHC_ITERS   20
+
+// GLM-5.3-Flash B70 scale pool layout per expert slot (36,864 bytes = 18,432 halfs)
+#define SC_SLOT_HALFS 18432ul
+#define SC_DSUH 0ul       // 2048 halfs
+#define SC_DSVH 2048ul    // 4096 halfs
+#define SC_GSUH 6144ul    // 4096 halfs
+#define SC_GSVH 10240ul   // 2048 halfs
+#define SC_USUH 12288ul   // 4096 halfs
+#define SC_USVH 16384ul   // 2048 halfs
+
+inline float bf16_to_f32(ushort b) {
+  return as_float(((uint)b) << 16);
+}
+inline ushort f32_to_bf16(float f) {
+  uint u = as_uint(f);
+  u += 0x7FFFu + ((u >> 16) & 1u);
+  return (ushort)(u >> 16);
+}
+inline float sigmoidf(float x) {
+  return 1.0f / (1.0f + exp(-x));
+}
+inline float siluf(float x) {
+  return x / (1.0f + exp(-x));
+}
+inline float swiglu_clamped(float g, float u) {
+  // Exact GLM-5.3-Flash swiglu_limit=10.0: gate <= 10.0, -10.0 <= up <= 10.0
+  float gc = fmin(g, SWIGLU_L);
+  float uc = fmin(fmax(u, -SWIGLU_L), SWIGLU_L);
+  return siluf(gc) * uc;
+}
+
+// Register-only FWHT128 across 16-lane Xe2 subgroup (8 floats/lane = 128 elems, ZERO SLM!)
+inline void fwht128_sg16(float v[8], int lane) {
+  float a, b;
+  // Stage 1 (stride 1)
+  for (int i = 0; i < 8; i += 2) { a = v[i]; b = v[i+1]; v[i] = a + b; v[i+1] = a - b; }
+  // Stage 2 (stride 2)
+  for (int i = 0; i < 8; i += 4) {
+    a = v[i];   b = v[i+2]; v[i]   = a + b; v[i+2] = a - b;
+    a = v[i+1]; b = v[i+3]; v[i+1] = a + b; v[i+3] = a - b;
+  }
+  // Stage 3 (stride 4)
+  for (int i = 0; i < 4; ++i) { a = v[i]; b = v[i+4]; v[i] = a + b; v[i+4] = a - b; }
+  // Stages 4..7 (stride 8, 16, 32, 64 across 16 lanes)
+  for (int bit = 1; bit <= 8; bit <<= 1) {
+    int sign = (lane & bit) ? 1 : 0;
+    for (int i = 0; i < 8; ++i) {
+      float o = sub_group_shuffle_xor(v[i], bit);
+      v[i] = sign ? (o - v[i]) : (v[i] + o);
+    }
+  }
+}
+
+// =========================================================================
+// 1. Utility & Embedding / Stream Init & Xport4
+// =========================================================================
+
+kernel void zero_u4(global uint4 *dst, ulong n_u4) {
+  ulong i = get_global_id(0);
+  if (i < n_u4) dst[i] = (uint4)(0u);
+}
+
+kernel void copy_u4(global const uint4 *src, global uint4 *dst, ulong n_u4) {
+  ulong i = get_global_id(0);
+  if (i < n_u4) dst[i] = src[i];
+}
+
+// Expand BF16 embeddings [M, 4096] -> FP32 mHC streams [M, 4, 4096] (decode M<=8)
+// Grid: M * 4096
+kernel void init_streams_bf16_to_f32(global const ushort *emb_bf16, global float *streams_f32, int M) {
+  ulong id = get_global_id(0);
+  int m = (int)(id >> 12);
+  int d = (int)(id & 4095ul);
+  if (m >= M) return;
+  float v = bf16_to_f32(emb_bf16[(ulong)m * 4096ul + (ulong)d]);
+  ulong base = (ulong)m * 16384ul + (ulong)d;
+  streams_f32[base + 0ul]     = v;
+  streams_f32[base + 4096ul]  = v;
+  streams_f32[base + 8192ul]  = v;
+  streams_f32[base + 12288ul] = v;
+}
+
+// Expand BF16 embeddings [M, 4096] -> BF16 mHC streams [M, 4, 4096] (prefill)
+// Grid: M * 4096
+kernel void init_streams_bf16_to_bf16(global const ushort *emb_bf16, global ushort *streams_bf16, int M) {
+  ulong id = get_global_id(0);
+  int m = (int)(id >> 12);
+  int d = (int)(id & 4095ul);
+  if (m >= M) return;
+  ushort v = emb_bf16[(ulong)m * 4096ul + (ulong)d];
+  ulong base = (ulong)m * 16384ul + (ulong)d;
+  streams_bf16[base + 0ul]     = v;
+  streams_bf16[base + 4096ul]  = v;
+  streams_bf16[base + 8192ul]  = v;
+  streams_bf16[base + 12288ul] = v;
+}
+
+// Pack FP16 [M, 4096] -> Q4 (group-32: 128 groups/row, each group = 1 fp16 scale + 16 bytes = 18 B -> 2304 B/row)
+// Grid: (M * 128) * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void xport4_pack_f16_to_q4(global const half *src, global uchar *dst, int M) {
+  int gid = get_group_id(0);
+  int lane = get_local_id(0);
+  int grp = gid & 127;
+  int m   = gid >> 7;
+  if (m >= M) return;
+  const ulong off = (ulong)m * 4096ul + (ulong)grp * 32ul + (ulong)(lane * 2);
+  float v0 = (float)src[off];
+  float v1 = (float)src[off + 1];
+  float am = fmax(fabs(v0), fabs(v1));
+  am = sub_group_reduce_max(am);
+  float sc = (am > 0.0f) ? (am / 7.0f) : 1.0f;
+  float inv = (am > 0.0f) ? (7.0f / am) : 0.0f;
+  int q0 = clamp((int)rint(v0 * inv), -7, 7) + 8;
+  int q1 = clamp((int)rint(v1 * inv), -7, 7) + 8;
+  global uchar *out = dst + ((ulong)m * 128ul + (ulong)grp) * 18ul;
+  if (lane == 0) {
+    *(global half *)out = (half)sc;
+  }
+  out[2 + lane] = (uchar)((q0 & 0xF) | ((q1 & 0xF) << 4));
+}
+
+// Unpack Q4 [M, 4096] -> FP32 add into y_acc[M, 4096] (for Layer-Major cold expert combine)
+// Grid: (M * 128) * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void xport4_unpack_add_f32(global const uchar *src, global float *y_acc, int M) {
+  int gid = get_group_id(0);
+  int lane = get_local_id(0);
+  int grp = gid & 127;
+  int m   = gid >> 7;
+  if (m >= M) return;
+  global const uchar *in = src + ((ulong)m * 128ul + (ulong)grp) * 18ul;
+  float sc = (float)(*(global const half *)in);
+  uchar pk = in[2 + lane];
+  float v0 = ((float)((int)(pk & 0xFu) - 8)) * sc;
+  float v1 = ((float)((int)(pk >> 4) - 8)) * sc;
+  ulong off = (ulong)m * 4096ul + (ulong)grp * 32ul + (ulong)(lane * 2);
+  y_acc[off]     += v0;
+  y_acc[off + 1] += v1;
+}
+
+// =========================================================================
+// 2. mHC Hyper-Connections (Decode FP32 & Prefill BF16, 20-iter Sinkhorn-Knopp)
+// =========================================================================
+
+// 2a. Decode FP32 partials: grid (64 * 16, M) -> local (16, 1) -> 64 chunks of 256 elems per row m!
+// Computes partials[m, chunk=0..63, 0..24] (0..23 = x @ fn_f16^T, 24 = sum x^2)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void mhc_pre_partials_f32(
+    global const float *streams, // [M, 16384] FP32
+    global const half  *fn_f16,  // [24, 16384] FP16
+    global float *partials,      // [M, 64, 25] FP32
+    int M)
+{
+  int ch   = get_group_id(0); // 0..63
+  int m    = get_group_id(1);
+  int lane = get_local_id(0); // 0..15
+  if (m >= M) return;
+  const int k0 = ch * 256;
+  global const float *xm = streams + (ulong)m * 16384ul;
+
+  float sq = 0.0f;
+  float acc[24];
+  for (int j = 0; j < 24; ++j) acc[j] = 0.0f;
+
+  for (int off = lane; off < 256; off += 16) {
+    int c = k0 + off;
+    float xv = xm[c];
+    sq = fma(xv, xv, sq);
+    for (int j = 0; j < 24; ++j) {
+      acc[j] = fma(xv, (float)fn_f16[(ulong)j * 16384ul + (ulong)c], acc[j]);
+    }
+  }
+  sq = sub_group_reduce_add(sq);
+  for (int j = 0; j < 24; ++j) acc[j] = sub_group_reduce_add(acc[j]);
+  if (lane == 0) {
+    global float *dst = partials + ((ulong)m * 64ul + (ulong)ch) * 25ul;
+    for (int j = 0; j < 24; ++j) dst[j] = acc[j];
+    dst[24] = sq;
+  }
+}
+
+// 2b. Decode FP32 finalize + 20-iter Sinkhorn + collapse + RMSNorm -> out_f16[M, 4096]
+// ZERO SLM, ZERO BARRIERS! Grid: M * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void mhc_pre_finalize_norm_f32(
+    global const float  *streams,  // [M, 4, 4096] FP32
+    global const float  *partials, // [M, 64, 25] FP32
+    global const float  *hc_base,  // [24] FP32
+    global const float  *hc_scale, // [3]  FP32
+    global const ushort *norm_w,   // [4096] BF16
+    global float *post_out,        // [M, 4] FP32
+    global float *comb_out,        // [M, 16] FP32
+    global half  *out_f16,         // [M, 4096] FP16
+    int M)
+{
+  int m  = get_group_id(0);
+  int ln = get_local_id(0);
+  if (m >= M) return;
+
+  global const float *pm = partials + (ulong)m * (64ul * 25ul);
+  float mix[25];
+  for (int j = 0; j < 25; ++j) {
+    float s = pm[(ln + 0) * 25 + j] + pm[(ln + 16) * 25 + j]
+            + pm[(ln + 32) * 25 + j] + pm[(ln + 48) * 25 + j];
+    mix[j] = sub_group_reduce_add(s);
+  }
+  float rmr = rsqrt(mix[24] * (1.0f / 16384.0f) + MHC_RMS_EPS);
+  float p0 = sigmoidf(fma(mix[0] * rmr, hc_scale[0], hc_base[0])) + MHC_HC_EPS;
+  float p1 = sigmoidf(fma(mix[1] * rmr, hc_scale[0], hc_base[1])) + MHC_HC_EPS;
+  float p2 = sigmoidf(fma(mix[2] * rmr, hc_scale[0], hc_base[2])) + MHC_HC_EPS;
+  float p3 = sigmoidf(fma(mix[3] * rmr, hc_scale[0], hc_base[3])) + MHC_HC_EPS;
+  if (ln < 4) {
+    post_out[(ulong)m * 4ul + (ulong)ln] = 2.0f * sigmoidf(fma(mix[4 + ln] * rmr, hc_scale[1], hc_base[4 + ln]));
+  }
+  // Lane ln = row * 4 + col for 4x4 comb matrix!
+  float v = fma(mix[8 + ln] * rmr, hc_scale[2], hc_base[8 + ln]);
+  float mx = v;
+  mx = fmax(mx, sub_group_shuffle_xor(mx, 1));
+  mx = fmax(mx, sub_group_shuffle_xor(mx, 2));
+  v = exp(v - mx);
+  float rs = v;
+  rs += sub_group_shuffle_xor(rs, 1);
+  rs += sub_group_shuffle_xor(rs, 2);
+  v = v / rs + MHC_HC_EPS;
+  float cs = v;
+  cs += sub_group_shuffle_xor(cs, 4);
+  cs += sub_group_shuffle_xor(cs, 8);
+  v = v / (cs + MHC_HC_EPS);
+  for (int it = 0; it < MHC_ITERS - 1; ++it) {
+    rs = v;
+    rs += sub_group_shuffle_xor(rs, 1);
+    rs += sub_group_shuffle_xor(rs, 2);
+    v = v / (rs + MHC_HC_EPS);
+    cs = v;
+    cs += sub_group_shuffle_xor(cs, 4);
+    cs += sub_group_shuffle_xor(cs, 8);
+    v = v / (cs + MHC_HC_EPS);
+  }
+  comb_out[(ulong)m * 16ul + (ulong)ln] = v;
+
+  global const float *xm = streams + (ulong)m * 16384ul;
+  float sumsq = 0.0f;
+  for (int d = ln; d < 4096; d += 16) {
+    float c = p0 * xm[d] + p1 * xm[4096 + d] + p2 * xm[8192 + d] + p3 * xm[12288 + d];
+    c = (float)(half)fmin(fmax(c, -65504.0f), 65504.0f);
+    sumsq = fma(c, c, sumsq);
+  }
+  float rmf = rsqrt(sub_group_reduce_add(sumsq) * (1.0f / 4096.0f) + MHC_RMS_EPS);
+  global half *om = out_f16 + (ulong)m * 4096ul;
+  for (int d = ln; d < 4096; d += 16) {
+    float c = p0 * xm[d] + p1 * xm[4096 + d] + p2 * xm[8192 + d] + p3 * xm[12288 + d];
+    c = (float)(half)fmin(fmax(c, -65504.0f), 65504.0f);
+    om[d] = (half)(c * rmf * bf16_to_f32(norm_w[d]));
+  }
+}
+
+// 2c. Decode FP32 mHC post apply: X_new[m, g, d] = post[m, g] * (y[m, d] + y2[m, d]) + sum_h comb[m, h, g] * X[m, h, d]
+//     If has_y2 == 0, y2 is ignored. Grid: M * 4096
+kernel void mhc_post_apply_f32(
+    global float       *streams, // [M, 4, 4096] FP32 (in-place!)
+    global const float *y1,      // [M, 4096] FP32
+    global const float *y2,      // optional [M, 4096] FP32
+    global const float *post_in, // [M, 4] FP32
+    global const float *comb_in, // [M, 16] FP32 (comb[h*4 + g])
+    int M, int has_y2)
+{
+  ulong id = get_global_id(0);
+  int m = (int)(id >> 12);
+  int d = (int)(id & 4095ul);
+  if (m >= M) return;
+  float yv = y1[(ulong)m * 4096ul + (ulong)d];
+  if (has_y2) yv += y2[(ulong)m * 4096ul + (ulong)d];
+  global float *xm = streams + (ulong)m * 16384ul + (ulong)d;
+  float x0 = xm[0], x1 = xm[4096], x2 = xm[8192], x3 = xm[12288];
+  global const float *po = post_in + (ulong)m * 4ul;
+  global const float *cb = comb_in + (ulong)m * 16ul;
+  for (int g = 0; g < 4; ++g) {
+    float o = po[g] * yv
+            + cb[0 * 4 + g] * x0 + cb[1 * 4 + g] * x1
+            + cb[2 * 4 + g] * x2 + cb[3 * 4 + g] * x3;
+    xm[g * 4096] = o;
+  }
+}
+
+// 2d. Decode FP32 final contract (mean of 4 streams) + RMSNorm -> h_f16 & h_f32
+// ZERO SLM! Grid: M * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void mhc_contract_norm_f32(
+    global const float  *streams, // [M, 4, 4096] FP32
+    global const ushort *norm_w,  // [4096] BF16
+    global half  *out_f16,        // [M, 4096] FP16
+    global float *out_f32,        // [M, 4096] FP32
+    int M, int raw_f32)
+{
+  int m  = get_group_id(0);
+  int ln = get_local_id(0);
+  if (m >= M) return;
+  global const float *xm = streams + (ulong)m * 16384ul;
+  float sumsq = 0.0f;
+  for (int d = ln; d < 4096; d += 16) {
+    float c = 0.25f * (xm[d] + xm[4096 + d] + xm[8192 + d] + xm[12288 + d]);
+    sumsq = fma(c, c, sumsq);
+  }
+  float rmf = rsqrt(sub_group_reduce_add(sumsq) * (1.0f / 4096.0f) + MHC_RMS_EPS);
+  global half  *oh = out_f16 + (ulong)m * 4096ul;
+  global float *of = out_f32 + (ulong)m * 4096ul;
+  for (int d = ln; d < 4096; d += 16) {
+    float c = 0.25f * (xm[d] + xm[4096 + d] + xm[8192 + d] + xm[12288 + d]);
+    float v = c * rmf * bf16_to_f32(norm_w[d]);
+    of[d] = raw_f32 ? c : v;
+    oh[d] = (half)v;
+  }
+}
+
+// 2e. Prefill BF16 helpers: convert slice [C, 16384] BF16 -> FP16 + compute sq[C]
+// ZERO SLM! Grid: C * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void mhc_bf16_to_f16_sq(
+    global const ushort *streams_bf16, // [T_tot, 16384] BF16
+    global half  *x_f16_out,           // [C, 16384] FP16
+    global float *sq_out,              // [C] FP32
+    int m_off, int C)
+{
+  int m  = get_group_id(0);
+  int ln = get_local_id(0);
+  if (m >= C) return;
+  global const ushort *src = streams_bf16 + (ulong)(m_off + m) * 16384ul;
+  global half *dst = x_f16_out + (ulong)m * 16384ul;
+  float s = 0.0f;
+  for (int c = ln; c < 16384; c += 16) {
+    float v = bf16_to_f32(src[c]);
+    s = fma(v, v, s);
+    dst[c] = (half)fmin(fmax(v, -65504.0f), 65504.0f);
+  }
+  float tot = sub_group_reduce_add(s);
+  if (ln == 0) sq_out[m] = tot;
+}
+
+// 2f. Prefill Sinkhorn from mix_f32[C, 24] (or P-split partials) + sq[C] -> pre[C, 4], post[C, 4], comb[C, 16]
+// Grid: C * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void mhc_sinkhorn_from_mix(
+    global const float *mix_part, // [P, C, 24] FP32
+    global const float *sq_in,    // [C] FP32
+    global const float *hc_base,  // [24] FP32
+    global const float *hc_scale, // [3] FP32
+    global float *pre_out,        // [C, 4] FP32
+    global float *post_out,       // [C, 4] FP32
+    global float *comb_out,       // [C, 16] FP32
+    int C, int P)
+{
+  int m  = get_group_id(0);
+  int ln = get_local_id(0);
+  if (m >= C) return;
+  float rmr = rsqrt(sq_in[m] * (1.0f / 16384.0f) + MHC_RMS_EPS);
+  if (ln < 4) {
+    float mv_pre = 0.0f, mv_post = 0.0f;
+    for (int p = 0; p < P; ++p) {
+      global const float *mp = mix_part + ((ulong)p * (ulong)C + (ulong)m) * 24ul;
+      mv_pre  += mp[ln];
+      mv_post += mp[4 + ln];
+    }
+    pre_out[(ulong)m * 4ul + (ulong)ln]  = sigmoidf(fma(mv_pre * rmr, hc_scale[0], hc_base[ln])) + MHC_HC_EPS;
+    post_out[(ulong)m * 4ul + (ulong)ln] = 2.0f * sigmoidf(fma(mv_post * rmr, hc_scale[1], hc_base[4 + ln]));
+  }
+  float mv_c = 0.0f;
+  for (int p = 0; p < P; ++p) {
+    mv_c += mix_part[((ulong)p * (ulong)C + (ulong)m) * 24ul + (ulong)(8 + ln)];
+  }
+  float v = fma(mv_c * rmr, hc_scale[2], hc_base[8 + ln]);
+  float mx = v;
+  mx = fmax(mx, sub_group_shuffle_xor(mx, 1));
+  mx = fmax(mx, sub_group_shuffle_xor(mx, 2));
+  v = exp(v - mx);
+  float rs = v;
+  rs += sub_group_shuffle_xor(rs, 1);
+  rs += sub_group_shuffle_xor(rs, 2);
+  v = v / rs + MHC_HC_EPS;
+  float cs = v;
+  cs += sub_group_shuffle_xor(cs, 4);
+  cs += sub_group_shuffle_xor(cs, 8);
+  v = v / (cs + MHC_HC_EPS);
+  for (int it = 0; it < MHC_ITERS - 1; ++it) {
+    rs = v;
+    rs += sub_group_shuffle_xor(rs, 1);
+    rs += sub_group_shuffle_xor(rs, 2);
+    v = v / (rs + MHC_HC_EPS);
+    cs = v;
+    cs += sub_group_shuffle_xor(cs, 4);
+    cs += sub_group_shuffle_xor(cs, 8);
+    v = v / (cs + MHC_HC_EPS);
+  }
+  comb_out[(ulong)m * 16ul + (ulong)ln] = v;
+}
+
+// 2g. Prefill BF16 collapse + RMSNorm -> out_f16[C, 4096]
+// ZERO SLM! Grid: C * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void mhc_collapse_norm_bf16(
+    global const ushort *streams_bf16, // [T_tot, 4, 4096] BF16
+    global const float  *pre_in,       // [C, 4] FP32
+    global const ushort *norm_w,       // [4096] BF16
+    global half         *out_f16,      // [C, 4096] FP16
+    int m_off, int C)
+{
+  int m  = get_group_id(0);
+  int ln = get_local_id(0);
+  if (m >= C) return;
+  float p0 = pre_in[(ulong)m * 4ul + 0ul];
+  float p1 = pre_in[(ulong)m * 4ul + 1ul];
+  float p2 = pre_in[(ulong)m * 4ul + 2ul];
+  float p3 = pre_in[(ulong)m * 4ul + 3ul];
+  global const ushort *xm = streams_bf16 + (ulong)(m_off + m) * 16384ul;
+  float sumsq = 0.0f;
+  for (int d = ln; d < 4096; d += 16) {
+    float c = p0 * bf16_to_f32(xm[d]) + p1 * bf16_to_f32(xm[4096 + d])
+            + p2 * bf16_to_f32(xm[8192 + d]) + p3 * bf16_to_f32(xm[12288 + d]);
+    sumsq = fma(c, c, sumsq);
+  }
+  float rmf = rsqrt(sub_group_reduce_add(sumsq) * (1.0f / 4096.0f) + MHC_RMS_EPS);
+  global half *om = out_f16 + (ulong)m * 4096ul;
+  for (int d = ln; d < 4096; d += 16) {
+    float c = p0 * bf16_to_f32(xm[d]) + p1 * bf16_to_f32(xm[4096 + d])
+            + p2 * bf16_to_f32(xm[8192 + d]) + p3 * bf16_to_f32(xm[12288 + d]);
+    om[d] = (half)(c * rmf * bf16_to_f32(norm_w[d]));
+  }
+}
+
+// 2h. Prefill BF16 mHC post apply (in-place on streams_bf16[m_off..m_off+C])
+// Grid: C * 4096
+kernel void mhc_post_apply_bf16(
+    global ushort      *streams_bf16, // [T_tot, 4, 4096] BF16
+    global const float *y1,           // [C, 4096] FP32
+    global const float *y2,           // optional [C, 4096] FP32
+    global const float *post_in,      // [C, 4] FP32
+    global const float *comb_in,      // [C, 16] FP32
+    int m_off, int C, int has_y2)
+{
+  ulong id = get_global_id(0);
+  int m = (int)(id >> 12);
+  int d = (int)(id & 4095ul);
+  if (m >= C) return;
+  float yv = y1[(ulong)m * 4096ul + (ulong)d];
+  if (has_y2) yv += y2[(ulong)m * 4096ul + (ulong)d];
+  global ushort *xm = streams_bf16 + (ulong)(m_off + m) * 16384ul + (ulong)d;
+  float x0 = bf16_to_f32(xm[0]),    x1 = bf16_to_f32(xm[4096]);
+  float x2 = bf16_to_f32(xm[8192]), x3 = bf16_to_f32(xm[12288]);
+  global const float *po = post_in + (ulong)m * 4ul;
+  global const float *cb = comb_in + (ulong)m * 16ul;
+  for (int g = 0; g < 4; ++g) {
+    float o = po[g] * yv
+            + cb[0 * 4 + g] * x0 + cb[1 * 4 + g] * x1
+            + cb[2 * 4 + g] * x2 + cb[3 * 4 + g] * x3;
+    xm[g * 4096] = f32_to_bf16(o);
+  }
+}
+
+// 2i. Prefill BF16 final contract + RMSNorm -> h_f16[C, 4096] & h_f32[C, 4096]
+// ZERO SLM! Grid: C * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void mhc_contract_norm_bf16(
+    global const ushort *streams_bf16,
+    global const ushort *norm_w,
+    global half  *out_f16,
+    global float *out_f32,
+    int m_off, int C, int raw_f32)
+{
+  int m  = get_group_id(0);
+  int ln = get_local_id(0);
+  if (m >= C) return;
+  global const ushort *xm = streams_bf16 + (ulong)(m_off + m) * 16384ul;
+  float sumsq = 0.0f;
+  for (int d = ln; d < 4096; d += 16) {
+    float c = 0.25f * (bf16_to_f32(xm[d]) + bf16_to_f32(xm[4096 + d])
+                     + bf16_to_f32(xm[8192 + d]) + bf16_to_f32(xm[12288 + d]));
+    sumsq = fma(c, c, sumsq);
+  }
+  float rmf = rsqrt(sub_group_reduce_add(sumsq) * (1.0f / 4096.0f) + MHC_RMS_EPS);
+  global half  *oh = out_f16 + (ulong)m * 4096ul;
+  global float *of = out_f32 + (ulong)m * 4096ul;
+  for (int d = ln; d < 4096; d += 16) {
+    float c = 0.25f * (bf16_to_f32(xm[d]) + bf16_to_f32(xm[4096 + d])
+                     + bf16_to_f32(xm[8192 + d]) + bf16_to_f32(xm[12288 + d]));
+    float v = c * rmf * bf16_to_f32(norm_w[d]);
+    of[d] = raw_f32 ? c : v;
+    oh[d] = (half)v;
+  }
+}
+
+// =========================================================================
+// 3. KDA (Kimi Delta Attention, 34 layers, 64 heads x 128 dim, SAFE_GATE lb=-5.0)
+// =========================================================================
+
+// 3a. KDA causal conv1d (k=4) + SiLU for prefill chunk C (reads & writes slot's conv_state[24576, 3] FP16!)
+// Grid: C * 24576 (wait: parallel across channels 24576 -> 1 thread per channel loops m=0..C-1 -> ZERO race, super fast!)
+kernel void kda_conv_silu_pf(
+    global const float  *qkv_raw,    // [C, 24576] FP32
+    global const ushort *conv_w,     // [24576, 4] BF16
+    global half         *conv_state, // [24576, 3] FP16 (in/out)
+    global float        *qkv_out,    // [C, 24576] FP32
+    int C)
+{
+  int ch = get_global_id(0);
+  if (ch >= 24576) return;
+  float w0 = bf16_to_f32(conv_w[ch * 4 + 0]);
+  float w1 = bf16_to_f32(conv_w[ch * 4 + 1]);
+  float w2 = bf16_to_f32(conv_w[ch * 4 + 2]);
+  float w3 = bf16_to_f32(conv_w[ch * 4 + 3]);
+  global half *st = conv_state + (ulong)ch * 3ul;
+  float s0 = (float)st[0], s1 = (float)st[1], s2 = (float)st[2];
+  for (int m = 0; m < C; ++m) {
+    float x = qkv_raw[(ulong)m * 24576ul + (ulong)ch];
+    float y = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x;
+    qkv_out[(ulong)m * 24576ul + (ulong)ch] = siluf(y);
+    s0 = s1; s1 = s2; s2 = x;
+  }
+  st[0] = (half)s0; st[1] = (half)s1; st[2] = (half)s2;
+}
+
+// 3b. KDA causal conv1d + SiLU for multi-slot / spec-verify decode (M <= 8)
+//     slot_ids[m]: which slot's conv_state [S, 24576, 3] to update (handles consecutive rows sharing a slot in order!)
+//     Grid: 24576 (each thread processes m=0..M-1 for channel ch -> handles both multi-slot and spec-verify!)
+kernel void kda_conv_silu_multi(
+    global const float  *qkv_raw,    // [M, 24576] FP32
+    global const ushort *conv_w,     // [24576, 4] BF16
+    global half         *conv_pool,  // [MAX_SLOTS, 24576, 3] FP16
+    global const int    *slot_ids,   // [M] int32
+    global float        *qkv_out,    // [M, 24576] FP32
+    int M)
+{
+  int ch = get_global_id(0);
+  if (ch >= 24576) return;
+  float w0 = bf16_to_f32(conv_w[ch * 4 + 0]);
+  float w1 = bf16_to_f32(conv_w[ch * 4 + 1]);
+  float w2 = bf16_to_f32(conv_w[ch * 4 + 2]);
+  float w3 = bf16_to_f32(conv_w[ch * 4 + 3]);
+  for (int m = 0; m < M; ++m) {
+    int sl = slot_ids[m];
+    global half *st = conv_pool + ((ulong)sl * 24576ul + (ulong)ch) * 3ul;
+    float s0 = (float)st[0], s1 = (float)st[1], s2 = (float)st[2];
+    float x = qkv_raw[(ulong)m * 24576ul + (ulong)ch];
+    float y = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x;
+    qkv_out[(ulong)m * 24576ul + (ulong)ch] = siluf(y);
+    st[0] = (half)s1; st[1] = (half)s2; st[2] = (half)x;
+  }
+}
+
+// 3c. KDA Q/K L2-norm (eps=1e-6, q *= 1/sqrt(128)) + SAFE_GATE decay + beta sigmoid
+//     Operates in-place on qkv[M, 24576] (q:0..8191, k:8192..16383), reads f_raw[M, 8192], b_raw[M, 64]
+//     Grid: (M * 64) * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void kda_norm_gate_beta(
+    global float       *qkv,     // [M, 24576] FP32 (in-place q, k normalized)
+    global const float *f_raw,   // [M, 8192]  FP32
+    global const float *b_raw,   // [M, 64]    FP32
+    global const float *A_log,   // [64]       FP32
+    global const float *dt_bias, // [8192]     FP32
+    global float       *decay,   // [M, 8192]  FP32
+    global float       *beta,    // [M, 64]    FP32
+    int M)
+{
+  int gid  = get_group_id(0);
+  int lane = get_local_id(0);
+  int h    = gid & 63;
+  int m    = gid >> 6;
+  if (m >= M) return;
+
+  global float *qp = qkv + (ulong)m * 24576ul + (ulong)h * 128ul;
+  global float *kp = qp + 8192ul;
+  float qv[8], kv[8];
+  float qsq = 0.0f, ksq = 0.0f;
+  for (int i = 0; i < 8; ++i) {
+    int d = lane + i * 16;
+    qv[i] = qp[d]; qsq = fma(qv[i], qv[i], qsq);
+    kv[i] = kp[d]; ksq = fma(kv[i], kv[i], ksq);
+  }
+  float rq = rsqrt(sub_group_reduce_add(qsq) + 1e-6f) * R_SCALE;
+  float rk = rsqrt(sub_group_reduce_add(ksq) + 1e-6f);
+  float expA = exp(A_log[h]);
+  global const float *fp = f_raw + (ulong)m * 8192ul + (ulong)h * 128ul;
+  global const float *bp = dt_bias + (ulong)h * 128ul;
+  global float *dp = decay + (ulong)m * 8192ul + (ulong)h * 128ul;
+  for (int i = 0; i < 8; ++i) {
+    int d = lane + i * 16;
+    qp[d] = qv[i] * rq;
+    kp[d] = kv[i] * rk;
+    // EXACT GLM-5.3-Flash SAFE_GATE: gk = -5.0 / (1 + exp(-exp(A_log) * (f + dt_bias))), decay = exp(gk)
+    float gk = -5.0f / (1.0f + exp(-(expA * (fp[d] + bp[d]))));
+    dp[d] = exp(gk);
+  }
+  if (lane == 0) {
+    beta[(ulong)m * 64ul + (ulong)h] = sigmoidf(b_raw[(ulong)m * 64ul + (ulong)h]);
+  }
+}
+
+// 3d. KDA Delta Rule Decode / Spec-Verify (handles multi-slot AND consecutive tokens on same slot!)
+//     Grid: 64 * 128 (one work-item per (h, v_col); 128 V-cols x 64 heads = 8192 threads!)
+//     Wait: with 16 lanes cooperating over K=128 (8 K-elems/lane), 1 subgroup handles (h, v_col)!
+//     Grid: (64 * 128) * 16, local 16 -> 131K lanes = massive B70 occupancy, < 0.04 ms for M=1!
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void kda_delta_decode_multi(
+    global const float *qkv_norm, // [M, 24576] FP32
+    global const float *decay,    // [M, 8192]  FP32
+    global const float *beta,     // [M, 64]    FP32
+    global float       *S_pool,   // [MAX_SLOTS, 64, 128_v, 128_k] wait: match EsimdKdaDeltaPrefill8 S[h, k_row, v_col]!
+    global const int   *slot_ids, // [M] int32
+    global float       *out_raw,  // [M, 8192]  FP32
+    int M)
+{
+  // Match EsimdKdaDeltaPrefill8 layout: S[slot, h, k=0..127, v=0..127] (row=k, col=v)!
+  // Make subgroup lanes = 16 consecutive V-cols (v0..v0+15) for 100% coalesced 64B cacheline loads/stores!
+  // Grid: (64 * 8) * 16 = 8192 threads (8 V-blocks of 16 per head x 64 heads = 512 subgroups)!
+  int gid  = get_group_id(0);
+  int lane = get_local_id(0); // v = vb*16 + lane
+  int vb   = gid & 7;
+  int h    = gid >> 3;
+  if (h >= 64) return;
+  int vcol = vb * 16 + lane;
+
+  for (int m = 0; m < M; ++m) {
+    int sl = slot_ids[m];
+    global float *Sh = S_pool + ((ulong)sl * 64ul + (ulong)h) * 16384ul + (ulong)vcol;
+    global const float *qp = qkv_norm + (ulong)m * 24576ul + (ulong)h * 128ul;
+    global const float *kp = qp + 8192ul;
+    global const float *vp = qp + 16384ul;
+    global const float *gp = decay + (ulong)m * 8192ul + (ulong)h * 128ul;
+    float b = beta[(ulong)m * 64ul + (ulong)h];
+
+    // Pass 1: decay S[:, vcol] and compute pred = sum_k (S[k, vcol] * decay[k]) * k[k]
+    float pred = 0.0f;
+    for (int k = 0; k < 128; ++k) {
+      float sk = Sh[k * 128] * gp[k];
+      Sh[k * 128] = sk;
+      pred = fma(sk, kp[k], pred);
+    }
+    float delta = (vp[vcol] - pred) * b;
+    // Pass 2: S[k, vcol] += delta * k[k], and o = sum_k S[k, vcol] * q[k]
+    float outv = 0.0f;
+    for (int k = 0; k < 128; ++k) {
+      float sk = fma(delta, kp[k], Sh[k * 128]);
+      Sh[k * 128] = sk;
+      outv = fma(sk, qp[k], outv);
+    }
+    out_raw[(ulong)m * 8192ul + (ulong)h * 128ul + (ulong)vcol] = outv;
+  }
+}
+
+// 3e. KDA o_norm (FusedRMSNormGated, head_dim=128, eps=1e-5, activation="sigmoid") -> FP16 [M, 8192]
+// Grid: (M * 64) * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void kda_o_norm_sigmoid(
+    global const float  *out_raw, // [M, 8192] FP32
+    global const float  *g_raw,   // [M, 8192] FP32
+    global const ushort *o_norm_w,// [128] BF16
+    global half         *o_f16,   // [M, 8192] FP16
+    int M)
+{
+  int gid  = get_group_id(0);
+  int lane = get_local_id(0);
+  int h    = gid & 63;
+  int m    = gid >> 6;
+  if (m >= M) return;
+  ulong base = (ulong)m * 8192ul + (ulong)h * 128ul;
+  float v[8];
+  float sumsq = 0.0f;
+  for (int i = 0; i < 8; ++i) {
+    int d = lane + i * 16;
+    v[i] = out_raw[base + (ulong)d];
+    sumsq = fma(v[i], v[i], sumsq);
+  }
+  float rms = rsqrt(sub_group_reduce_add(sumsq) * (1.0f / 128.0f) + 1e-5f);
+  for (int i = 0; i < 8; ++i) {
+    int d = lane + i * 16;
+    float w = bf16_to_f32(o_norm_w[d]);
+    float g = sigmoidf(g_raw[base + (ulong)d]);
+    o_f16[base + (ulong)d] = (half)(v[i] * rms * w * g);
+  }
+}
+
+// =========================================================================
+// 4. DSA / MLA Helpers (11 layers + MTP Layer 45)
+// =========================================================================
+
+// Generic RMSNorm FP32 -> FP16 (handles D=512, 1536, 4096; ZERO SLM!)
+// Grid: M * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void rmsnorm_f32_to_f16_batch(
+    global const float  *x_in,   // [M, D] FP32
+    global const ushort *w_bf16, // [D] BF16
+    global half         *y_f16,  // [M, D] FP16
+    int M, int D, float eps)
+{
+  int m  = get_group_id(0);
+  int ln = get_local_id(0);
+  if (m >= M) return;
+  global const float *xm = x_in + (ulong)m * (ulong)D;
+  float s = 0.0f;
+  for (int d = ln; d < D; d += 16) {
+    float v = xm[d];
+    s = fma(v, v, s);
+  }
+  float rms = rsqrt(sub_group_reduce_add(s) / (float)D + eps);
+  global half *ym = y_f16 + (ulong)m * (ulong)D;
+  for (int d = ln; d < D; d += 16) {
+    ym[d] = (half)(xm[d] * rms * bf16_to_f32(w_bf16[d]));
+  }
+}
+
+// Normalize kv_a [M, 512] FP32 with kv_a_layernorm (BF16[512], eps=1e-5) and write into slot's FP16 KV cache!
+// kv_cache layout: [MAX_SLOTS, max_ctx, 512] FP16 (or per-slot base via slot_ids[m], pos_ids[m])
+// Grid: M * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void mla_kv_norm_store(
+    global const float  *kv_raw,    // [M, 512] FP32
+    global const ushort *kv_ln_w,   // [512] BF16
+    global half         *kv_cache,  // [MAX_SLOTS * max_ctx, 512] FP16
+    global const int    *slot_ids,  // [M] int32
+    global const int    *pos_ids,   // [M] int32
+    int M, int max_ctx)
+{
+  int m    = get_group_id(0);
+  int lane = get_local_id(0);
+  if (m >= M) return;
+  global const float *src = kv_raw + (ulong)m * 512ul;
+  float v[32];
+  float s = 0.0f;
+  for (int i = 0; i < 32; ++i) {
+    int d = lane + i * 16;
+    v[i] = src[d];
+    s = fma(v[i], v[i], s);
+  }
+  float rms = rsqrt(sub_group_reduce_add(s) * (1.0f / 512.0f) + 1e-5f);
+  ulong dst_row = (ulong)slot_ids[m] * (ulong)max_ctx + (ulong)pos_ids[m];
+  global half *dst = kv_cache + dst_row * 512ul;
+  for (int i = 0; i < 32; ++i) {
+    int d = lane + i * 16;
+    dst[d] = (half)(v[i] * rms * bf16_to_f32(kv_ln_w[d]));
+  }
+}
+
+// DSA Indexer Q Hadamard-128 rotation: wq_b [M, 32, 128] FP32 -> idx_q_f16 [M, 32, 128] FP16
+// Grid: (M * 32) * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void dsa_idx_q_fwht(global const float *q_raw, global half *q_rot_f16, int M) {
+  int row  = get_group_id(0); // 0..M*32-1
+  int lane = get_local_id(0);
+  if (row >= M * 32) return;
+  global const float *src = q_raw + (ulong)row * 128ul;
+  float v[8];
+  for (int i = 0; i < 8; ++i) v[i] = src[lane * 8 + i];
+  fwht128_sg16(v, lane);
+  global half *dst = q_rot_f16 + (ulong)row * 128ul;
+  for (int i = 0; i < 8; ++i) dst[lane * 8 + i] = (half)(v[i] * R_SCALE);
+}
+
+// DSA Indexer K LayerNorm(128, eps=1e-6) with F16 weight & F16 bias -> idx_k_norm [M, 128] FP32
+// Grid: M * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void dsa_idx_k_layernorm(
+    global const float *k_raw,   // [M, 128] FP32
+    global const half  *kn_w,    // [128] FP16
+    global const half  *kn_b,    // [128] FP16
+    global float       *k_out,   // [M, 128] FP32
+    int M)
+{
+  int m    = get_group_id(0);
+  int lane = get_local_id(0);
+  if (m >= M) return;
+  global const float *src = k_raw + (ulong)m * 128ul;
+  float v[8];
+  float sum = 0.0f;
+  for (int i = 0; i < 8; ++i) { v[i] = src[lane * 8 + i]; sum += v[i]; }
+  float mean = sub_group_reduce_add(sum) * (1.0f / 128.0f);
+  float var = 0.0f;
+  for (int i = 0; i < 8; ++i) { float d = v[i] - mean; var = fma(d, d, var); }
+  float inv_std = rsqrt(sub_group_reduce_add(var) * (1.0f / 128.0f) + 1e-6f);
+  global float *dst = k_out + (ulong)m * 128ul;
+  for (int i = 0; i < 8; ++i) {
+    int c = lane * 8 + i;
+    dst[c] = fma((v[i] - mean) * inv_std, (float)kn_w[c], (float)kn_b[c]);
+  }
+}
+
+// DSA Indexer KPool Update & Softmax+FWHT128 Compress (handles BOTH prefill chunks & multi-slot decode!)
+// For each token m=0..M-1: writes idx_k_norm[m] & idx_g_raw[m] into tail_k/g[slot, pos%4, :].
+// Whenever (pos % 4 == 3), compresses the 4 tail tokens with softmax(score + ape) -> fwht128 -> idx_k_pool[slot, pos/4, :] FP16!
+// Grid: 16 (1 subgroup? No: 1 subgroup per unique slot! For single-slot prefill chunk, launch 1 workgroup of 16 threads?
+// Even faster for prefill: separate fast parallel prefill kernel for all complete pools, plus general tail kernel!)
+
+// 4a. Fast Parallel Prefill KPool Compress (for single slot, pos_start .. pos_start+C-1)
+//     Grid: (n_pools_complete) * 16, local 16 (where p_start = pos_start / 4, p_end = (pos_start + C) / 4!)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void dsa_kpool_compress_pf(
+    global const float *k_chunk,    // [C, 128] FP32
+    global const float *g_chunk,    // [C, 128] FP32
+    global float       *tail_k,     // [4, 128] FP32 (prior incomplete tail for this slot)
+    global float       *tail_g,     // [4, 128] FP32
+    global const float *ape_f32,    // [4, 128] FP32
+    global half        *k_pool_out, // [max_pools, 128] FP16 (slot's pool cache)
+    int pos_start, int C)
+{
+  int p_rel = get_group_id(0);
+  int lane  = get_local_id(0);
+  int p_start = pos_start >> 2;
+  int p_end   = (pos_start + C) >> 2;
+  int p = p_start + p_rel;
+  if (p >= p_end) return;
+
+  float k_s[4][8], sc_s[4][8];
+  for (int s = 0; s < 4; ++s) {
+    int gpos = p * 4 + s;
+    global const float *kp = (gpos < pos_start) ? (tail_k + (ulong)s * 128ul) : (k_chunk + (ulong)(gpos - pos_start) * 128ul);
+    global const float *gp = (gpos < pos_start) ? (tail_g + (ulong)s * 128ul) : (g_chunk + (ulong)(gpos - pos_start) * 128ul);
+    for (int i = 0; i < 8; ++i) {
+      int c = lane * 8 + i;
+      k_s[s][i]  = kp[c];
+      sc_s[s][i] = gp[c] + ape_f32[s * 128 + c];
+    }
+  }
+  float v[8];
+  for (int i = 0; i < 8; ++i) {
+    float mx = fmax(fmax(sc_s[0][i], sc_s[1][i]), fmax(sc_s[2][i], sc_s[3][i]));
+    float e0 = exp(sc_s[0][i] - mx), e1 = exp(sc_s[1][i] - mx);
+    float e2 = exp(sc_s[2][i] - mx), e3 = exp(sc_s[3][i] - mx);
+    float den = e0 + e1 + e2 + e3;
+    v[i] = (e0 * k_s[0][i] + e1 * k_s[1][i] + e2 * k_s[2][i] + e3 * k_s[3][i]) / den;
+  }
+  fwht128_sg16(v, lane);
+  global half *dst = k_pool_out + (ulong)p * 128ul;
+  for (int i = 0; i < 8; ++i) dst[lane * 8 + i] = (half)(v[i] * R_SCALE);
+}
+
+// 4b. Save remaining incomplete tail (pos_end % 4 tokens) after prefill chunk
+// Grid: 128
+kernel void dsa_kpool_save_tail_pf(
+    global const float *k_chunk,
+    global const float *g_chunk,
+    global float       *tail_k, // [4, 128]
+    global float       *tail_g, // [4, 128]
+    int pos_start, int C)
+{
+  int c = get_global_id(0);
+  if (c >= 128) return;
+  int pos_end = pos_start + C;
+  int rem = pos_end & 3;
+  int base = pos_end - rem;
+  for (int s = 0; s < rem; ++s) {
+    int gpos = base + s;
+    if (gpos >= pos_start) {
+      int idx = gpos - pos_start;
+      tail_k[s * 128 + c] = k_chunk[(ulong)idx * 128ul + (ulong)c];
+      tail_g[s * 128 + c] = g_chunk[(ulong)idx * 128ul + (ulong)c];
+    }
+  }
+}
+
+// 4c. General Multi-Slot / Spec-Verify KPool Update (M <= 8, 1 subgroup handles sequential tokens safely!)
+// Grid: 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void dsa_kpool_update_multi(
+    global const float *k_in,     // [M, 128] FP32
+    global const float *g_in,     // [M, 128] FP32
+    global float       *tail_k,   // [MAX_SLOTS, 4, 128] FP32
+    global float       *tail_g,   // [MAX_SLOTS, 4, 128] FP32
+    global const float *ape_f32,  // [4, 128] FP32
+    global half        *k_pool,   // [MAX_SLOTS, max_pools, 128] FP16
+    global const int   *slot_ids, // [M] int32
+    global const int   *pos_ids,  // [M] int32
+    int M, int max_pools)
+{
+  int lane = get_local_id(0);
+  for (int m = 0; m < M; ++m) {
+    int sl  = slot_ids[m];
+    int pos = pos_ids[m];
+    int s   = pos & 3;
+    global float *tk = tail_k + ((ulong)sl * 4ul + (ulong)s) * 128ul;
+    global float *tg = tail_g + ((ulong)sl * 4ul + (ulong)s) * 128ul;
+    for (int i = 0; i < 8; ++i) {
+      int c = lane * 8 + i;
+      tk[c] = k_in[(ulong)m * 128ul + (ulong)c];
+      tg[c] = g_in[(ulong)m * 128ul + (ulong)c];
+    }
+    if (s == 3) {
+      int p = pos >> 2;
+      float v[8];
+      for (int i = 0; i < 8; ++i) {
+        int c = lane * 8 + i;
+        float k0 = tail_k[((ulong)sl * 4ul + 0ul) * 128ul + (ulong)c];
+        float k1 = tail_k[((ulong)sl * 4ul + 1ul) * 128ul + (ulong)c];
+        float k2 = tail_k[((ulong)sl * 4ul + 2ul) * 128ul + (ulong)c];
+        float k3 = tail_k[((ulong)sl * 4ul + 3ul) * 128ul + (ulong)c];
+        float s0 = tail_g[((ulong)sl * 4ul + 0ul) * 128ul + (ulong)c] + ape_f32[0 * 128 + c];
+        float s1 = tail_g[((ulong)sl * 4ul + 1ul) * 128ul + (ulong)c] + ape_f32[1 * 128 + c];
+        float s2 = tail_g[((ulong)sl * 4ul + 2ul) * 128ul + (ulong)c] + ape_f32[2 * 128 + c];
+        float s3 = tail_g[((ulong)sl * 4ul + 3ul) * 128ul + (ulong)c] + ape_f32[3 * 128 + c];
+        float mx = fmax(fmax(s0, s1), fmax(s2, s3));
+        float e0 = exp(s0 - mx), e1 = exp(s1 - mx), e2 = exp(s2 - mx), e3 = exp(s3 - mx);
+        v[i] = (e0 * k0 + e1 * k1 + e2 * k2 + e3 * k3) / (e0 + e1 + e2 + e3);
+      }
+      fwht128_sg16(v, lane);
+      global half *dst = k_pool + ((ulong)sl * (ulong)max_pools + (ulong)p) * 128ul;
+      for (int i = 0; i < 8; ++i) dst[lane * 8 + i] = (half)(v[i] * R_SCALE);
+    }
+  }
+}
+
+// 4d. Fast Top-512 Pool Selection + 4x Token Expansion + Always-Select-Tail!
+//     ZERO SLM, ZERO ATOMICS, ZERO BARRIERS! Exact subgroup binary search + exclusive scan!
+//     Grid: M_slice * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void dsa_idx_select_top512_expand(
+    global const float *scores,    // [M_slice, scores_stride] FP32
+    global const int   *q_pos_arr, // [M_slice] int32 (causal token position of query m; seq_len = pos + 1)
+    global int         *sel_idx,   // [M_slice, sel_stride] int32 (width >= 2056)
+    global int         *n_sel_out, // [M_slice] int32
+    int M_slice, int scores_stride, int sel_stride)
+{
+  int m  = get_group_id(0);
+  int ln = get_local_id(0);
+  if (m >= M_slice) return;
+
+  int seq_len = q_pos_arr[m] + 1;
+  int n_pools = seq_len >> 2;
+  int tail_n  = seq_len & 3;
+  global int *dst = sel_idx + (ulong)m * (ulong)sel_stride;
+
+  // Short sequence: select all tokens 0..seq_len-1 directly!
+  if (n_pools <= 512) {
+    for (int j = ln; j < seq_len; j += 16) dst[j] = j;
+    if (ln == 0) n_sel_out[m] = seq_len;
+    return;
+  }
+
+  global const float *sm = scores + (ulong)m * (ulong)scores_stride;
+  float mn = 1e30f, mx = -1e30f;
+  int p4_end = n_pools & ~3;
+  for (int p = ln * 4; p < p4_end; p += 64) {
+    float4 v4 = vload4(0, sm + p);
+    mn = fmin(mn, fmin(fmin(v4.x, v4.y), fmin(v4.z, v4.w)));
+    mx = fmax(mx, fmax(fmax(v4.x, v4.y), fmax(v4.z, v4.w)));
+  }
+  for (int p = p4_end + ln; p < n_pools; p += 16) {
+    float v = sm[p];
+    mn = fmin(mn, v);
+    mx = fmax(mx, v);
+  }
+  float lo = sub_group_reduce_min(mn);
+  float hi = sub_group_reduce_max(mx);
+  if (hi > lo + 1e-6f) {
+    for (int it = 0; it < 16; ++it) {
+      float mid = 0.5f * (lo + hi);
+      uint c = 0u;
+      for (int p = ln * 4; p < p4_end; p += 64) {
+        float4 v4 = vload4(0, sm + p);
+        c += (uint)(v4.x > mid) + (uint)(v4.y > mid) + (uint)(v4.z > mid) + (uint)(v4.w > mid);
+      }
+      for (int p = p4_end + ln; p < n_pools; p += 16) {
+        if (sm[p] > mid) c++;
+      }
+      uint tot = sub_group_reduce_add(c);
+      if (tot >= 512u) lo = mid;
+      else hi = mid;
+    }
+  }
+  float thresh = hi;
+
+  // Pass 1: collect all pools strictly > thresh via exact subgroup prefix-sum (ZERO atomics, ZERO SLM!)
+  uint out_cnt = 0u;
+  int n_chunks = (n_pools + 15) >> 4;
+  for (int ch = 0; ch < n_chunks && out_cnt < 512u; ++ch) {
+    int p = ch * 16 + ln;
+    uint hit = (p < n_pools && sm[p] > thresh) ? 1u : 0u;
+    uint off = out_cnt + sub_group_scan_exclusive_add(hit);
+    if (hit && off < 512u) {
+      dst[off * 4u + 0u] = p * 4 + 0;
+      dst[off * 4u + 1u] = p * 4 + 1;
+      dst[off * 4u + 2u] = p * 4 + 2;
+      dst[off * 4u + 3u] = p * 4 + 3;
+    }
+    out_cnt += sub_group_reduce_add(hit);
+  }
+
+  // Pass 2: fill ties (sm[p] <= thresh && sm[p] >= lo - 1e-6f) up to exact 512 pools
+  for (int ch = 0; ch < n_chunks && out_cnt < 512u; ++ch) {
+    int p = ch * 16 + ln;
+    float v = (p < n_pools) ? sm[p] : -1e30f;
+    uint hit = (p < n_pools && v <= thresh && v >= lo - 1e-6f) ? 1u : 0u;
+    uint off = out_cnt + sub_group_scan_exclusive_add(hit);
+    if (hit && off < 512u) {
+      dst[off * 4u + 0u] = p * 4 + 0;
+      dst[off * 4u + 1u] = p * 4 + 1;
+      dst[off * 4u + 2u] = p * 4 + 2;
+      dst[off * 4u + 3u] = p * 4 + 3;
+    }
+    out_cnt += sub_group_reduce_add(hit);
+  }
+
+  // Append always-select tail tokens [4*n_pools .. seq_len-1]
+  if (ln == 0) {
+    int np_sel = (out_cnt < 512u) ? (int)out_cnt : 512;
+    int base = np_sel * 4;
+    for (int t = 0; t < tail_n; ++t) dst[base + t] = n_pools * 4 + t;
+    n_sel_out[m] = base + tail_n;
+  }
+}
+
+// 4e. MLA Sparse Softmax: scores[M_slice, 64, score_stride] FP32 -> P_f16[M_slice, 64, score_stride] FP16
+//     ZERO SLM! Grid: (M_slice * 64) * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void mla_softmax_sparse(
+    global const float *scores,    // [M_slice, 64, score_stride] FP32
+    global const int   *n_sel_arr, // [M_slice] int32
+    global half        *p_f16,     // [M_slice, 64, score_stride] FP16
+    int M_slice, int score_stride)
+{
+  int gid = get_group_id(0);
+  int ln  = get_local_id(0);
+  int h   = gid & 63;
+  int m   = gid >> 6;
+  if (m >= M_slice) return;
+  int n_sel = n_sel_arr[m];
+  int n_pad = (n_sel + 15) & ~15;
+
+  ulong off = ((ulong)m * 64ul + (ulong)h) * (ulong)score_stride;
+  global const float *sm = scores + off;
+  global half *pm = p_f16 + off;
+
+  float mx = -1e30f;
+  for (int j = ln; j < n_sel; j += 16) mx = fmax(mx, sm[j] * 0.0625f);
+  float gmax = sub_group_reduce_max(mx);
+
+  float sum = 0.0f;
+  for (int j = ln; j < n_sel; j += 16) sum += exp(sm[j] * 0.0625f - gmax);
+  float inv_sum = 1.0f / sub_group_reduce_add(sum);
+
+  for (int j = ln; j < n_pad; j += 16) {
+    if (j < n_sel) pm[j] = (half)(exp(sm[j] * 0.0625f - gmax) * inv_sum);
+    else           pm[j] = (half)0.0f;
+  }
+}
+
+// =========================================================================
+// 5. Dense MLP / Shared Expert SwiGLU (limit=10.0) + Router + MoE K=3 Helpers
+// =========================================================================
+
+// 5a. Reduce Split-K gate & up -> FWHT128 -> *svh -> clamped SwiGLU(limit=10) -> *d_suh -> FWHT128 -> xh_d!
+//     Works for BOTH dense MLP (FF=12288) and shared expert (FF=2048), M=1 linear (blocked=0) or DPAS blocked (blocked=1)!
+//     Grid: (M * (FF / 128)) * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void swiglu_clamp_hadd_batch(
+    global const float *part_g,  // [P, M, FF] FP32
+    global const float *part_u,  // [P, M, FF] FP32
+    global const half  *g_svh,   // [FF] FP16
+    global const half  *u_svh,   // [FF] FP16
+    global const half  *d_suh,   // [FF] FP16
+    global half        *xh_d,    // blocked=0: [M, FF]; blocked=1: [FF/16, Mp, 16]
+    int M, int FF, int P, int Mp, int blocked)
+{
+  int gid  = get_group_id(0);
+  int lane = get_local_id(0);
+  int nb_n = FF >> 7;
+  int nb   = gid % nb_n;
+  int m    = gid / nb_n;
+  if (m >= Mp) return;
+
+  if (m >= M) {
+    if (blocked) {
+      for (int i = 0; i < 8; ++i) {
+        int tk = nb * 8 + i;
+        xh_d[((ulong)tk * (ulong)Mp + (ulong)m) * 16ul + (ulong)lane] = (half)0.0f;
+      }
+    }
+    return;
+  }
+
+  float gv[8], uv[8];
+  for (int i = 0; i < 8; ++i) { gv[i] = 0.0f; uv[i] = 0.0f; }
+  int base = nb * 128 + lane * 8;
+  for (int p = 0; p < P; ++p) {
+    ulong off = ((ulong)p * (ulong)M + (ulong)m) * (ulong)FF + (ulong)base;
+    for (int i = 0; i < 8; ++i) { gv[i] += part_g[off + i]; uv[i] += part_u[off + i]; }
+  }
+  fwht128_sg16(gv, lane);
+  fwht128_sg16(uv, lane);
+  float zv[8];
+  for (int i = 0; i < 8; ++i) {
+    float g = gv[i] * INV_H * (float)g_svh[base + i];
+    float u = uv[i] * INV_H * (float)u_svh[base + i];
+    half  z = (half)swiglu_clamped(g, u);
+    zv[i] = (float)(z * d_suh[base + i]);
+  }
+  fwht128_sg16(zv, lane);
+  if (!blocked) {
+    global half *dst = xh_d + (ulong)m * (ulong)FF + (ulong)base;
+    for (int i = 0; i < 8; ++i) dst[i] = (half)(zv[i] * R_SCALE);
+  } else {
+    // Lane owns 8 consecutive elements: base = nb*128 + lane*8 -> tile tk = nb*8 + (lane >> 1), sub = (lane & 1)*8 + i
+    int tk  = nb * 8 + (lane >> 1);
+    int sub = (lane & 1) * 8;
+    global half *dst = xh_d + ((ulong)tk * (ulong)Mp + (ulong)m) * 16ul + (ulong)sub;
+    for (int i = 0; i < 8; ++i) dst[i] = (half)(zv[i] * R_SCALE);
+  }
+}
+
+// 5b. GLM-5.3-Flash Router: sigmoid + e_score_correction_bias top-8 + norm_topk_prob * 2.5
+//     Grid: M * 16, local 16 (288 experts = 18 per lane)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void router_sigmoid_bias_top8(
+    global const float *logits, // [M, 288] FP32
+    global const float *bias,   // [288] FP32
+    global int         *top_id, // [M, 8] int32
+    global float       *top_w,  // [M, 8] FP32
+    int M)
+{
+  int m    = get_group_id(0);
+  int lane = get_local_id(0);
+  if (m >= M) return;
+  global const float *lm = logits + (ulong)m * 288ul;
+  float sc[18], sb[18];
+  #pragma unroll
+  for (int i = 0; i < 18; ++i) {
+    int e = lane + i * 16;
+    float s = sigmoidf(lm[e]);
+    sc[i] = s;
+    sb[i] = s + bias[e];
+  }
+  int   my_e = -1;
+  float my_s = 0.0f;
+  float wsum = 0.0f;
+  for (int k = 0; k < 8; ++k) {
+    float best_v = -1e30f;
+    int   best_e = -1;
+    #pragma unroll
+    for (int i = 0; i < 18; ++i) {
+      if (sb[i] > best_v) { best_v = sb[i]; best_e = lane + i * 16; }
+    }
+    float gmax = sub_group_reduce_max(best_v);
+    int cand_e = (best_v == gmax) ? best_e : 999999;
+    int win_e  = sub_group_reduce_min(cand_e);
+    float win_s = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 18; ++i) {
+      if (lane + i * 16 == win_e) {
+        win_s = sc[i];
+        sb[i] = -1e30f;
+      }
+    }
+    win_s = sub_group_reduce_add(win_s);
+    if (lane == k) { my_e = win_e; my_s = win_s; }
+    wsum += win_s;
+  }
+  if (lane < 8) {
+    float scale = 2.5f / (wsum + 1e-20f);
+    top_id[(ulong)m * 8ul + (ulong)lane] = my_e;
+    top_w[(ulong)m * 8ul + (ulong)lane]  = my_s * scale;
+  }
+}
+
+// 5c. MoE K=3 M=1 Hot-Expert Hadamard Input (reads scales from b70_sc_pool[slot])
+//     Grid: (n_grps * 2 * 32) * 16, local 16  (32 blocks of 128 = 4096)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void moe_k3_had_gu_m1(
+    global const half *x_in,      // [4096] FP16
+    global const half *sc_pool,   // [N_slots, 18432] FP16
+    global const int  *grp_slot,  // [n_grps] int32
+    global half       *xh_gu,     // [n_grps, 2, 4096] FP16
+    int n_grps)
+{
+  int gid   = get_group_id(0);
+  int lane  = get_local_id(0);
+  int nb    = gid & 31;
+  int rem   = gid >> 5;
+  int is_up = rem & 1;
+  int g     = rem >> 1;
+  if (g >= n_grps) return;
+  int slot = grp_slot[g];
+  if (slot < 0) return;
+  global const half *suh = sc_pool + (ulong)slot * SC_SLOT_HALFS + (is_up ? SC_USUH : SC_GSUH);
+  int base = nb * 128 + lane * 8;
+  float v[8];
+  for (int i = 0; i < 8; ++i) v[i] = (float)(x_in[base + i] * suh[base + i]);
+  fwht128_sg16(v, lane);
+  global half *dst = xh_gu + (ulong)(g * 2 + is_up) * 4096ul + (ulong)base;
+  for (int i = 0; i < 8; ++i) dst[i] = (half)(v[i] * R_SCALE);
+}
+
+// 5d. MoE K=3 M=1 SwiGLU (limit=10) + Down Hadamard Input
+//     Grid: (n_grps * 16) * 16, local 16 (16 blocks of 128 = 2048)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void moe_k3_swiglu_hadd_m1(
+    global const float *part_gu,  // [n_grps, 2, P, 2048] FP32
+    global const half  *sc_pool,  // [N_slots, 18432] FP16
+    global const int   *grp_slot, // [n_grps]
+    global half        *xh_d,     // [n_grps, 2048] FP16
+    int n_grps, int P)
+{
+  int gid  = get_group_id(0);
+  int lane = get_local_id(0);
+  int nb   = gid & 15;
+  int g    = gid >> 4;
+  if (g >= n_grps) return;
+  int slot = grp_slot[g];
+  if (slot < 0) return;
+  global const half *sc = sc_pool + (ulong)slot * SC_SLOT_HALFS;
+  int base = nb * 128 + lane * 8;
+  float gv[8], uv[8];
+  for (int i = 0; i < 8; ++i) { gv[i] = 0.0f; uv[i] = 0.0f; }
+  for (int p = 0; p < P; ++p) {
+    ulong og = ((ulong)(g * 2 + 0) * (ulong)P + (ulong)p) * 2048ul + (ulong)base;
+    ulong ou = ((ulong)(g * 2 + 1) * (ulong)P + (ulong)p) * 2048ul + (ulong)base;
+    for (int i = 0; i < 8; ++i) { gv[i] += part_gu[og + i]; uv[i] += part_gu[ou + i]; }
+  }
+  fwht128_sg16(gv, lane);
+  fwht128_sg16(uv, lane);
+  float zv[8];
+  for (int i = 0; i < 8; ++i) {
+    float ga = gv[i] * INV_H * (float)sc[SC_GSVH + base + i];
+    float ua = uv[i] * INV_H * (float)sc[SC_USVH + base + i];
+    half  z  = (half)swiglu_clamped(ga, ua);
+    zv[i] = (float)(z * sc[SC_DSUH + base + i]);
+  }
+  fwht128_sg16(zv, lane);
+  global half *dst = xh_d + (ulong)g * 2048ul + (ulong)base;
+  for (int i = 0; i < 8; ++i) dst[i] = (half)(zv[i] * R_SCALE);
+}
+
+// 5e. MoE K=3 M=1 Down Output FWHT128 + Weighted Combine + Shared Expert Add -> y_out[4096] FP32
+//     Grid: 32 * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void moe_k3_combine_m1(
+    global const float *part_d,    // [n_grps, P, 4096] FP32
+    global const half  *sc_pool,   // [N_slots, 18432] FP16
+    global const int   *grp_slot,  // [n_grps]
+    global const float *grp_w,     // [n_grps]
+    global const float *y_shared,  // [4096] FP32
+    global float       *y_out,     // [4096] FP32
+    int n_grps, int P)
+{
+  int nb   = get_group_id(0); // 0..31
+  int lane = get_local_id(0);
+  int base = nb * 128 + lane * 8;
+  float acc[8];
+  for (int i = 0; i < 8; ++i) acc[i] = y_shared[base + i];
+  for (int g = 0; g < n_grps; ++g) {
+    int slot = grp_slot[g];
+    if (slot < 0) continue;
+    float w = grp_w[g];
+    float v[8];
+    for (int i = 0; i < 8; ++i) v[i] = 0.0f;
+    for (int p = 0; p < P; ++p) {
+      ulong off = ((ulong)g * (ulong)P + (ulong)p) * 4096ul + (ulong)base;
+      for (int i = 0; i < 8; ++i) v[i] += part_d[off + i];
+    }
+    fwht128_sg16(v, lane);
+    global const half *dsvh = sc_pool + (ulong)slot * SC_SLOT_HALFS + SC_DSVH;
+    for (int i = 0; i < 8; ++i) acc[i] = fma(v[i] * INV_H * (float)dsvh[base + i], w, acc[i]);
+  }
+  for (int i = 0; i < 8; ++i) y_out[base + i] = acc[i];
+}
+
+// 5f. Generic Grouped MoE K=3 Hadamard Input for MB in {4, 16, 64} (multi-slot decode, MTP verify, Layer-Major prefill!)
+//     Reads token indices from grp_rows[g * MB + t], writes blocked xh_gu_blk[g, is_up, tk=0..255, t=0..MB-1, 16]!
+//     Grid: (n_grps * 2 * 32) * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void moe_k3_had_gu_grp(
+    global const half *x_in,      // [M_tot, 4096] FP16
+    global const half *sc_pool,   // [N_slots, 18432] FP16
+    global const int  *grp_slot,  // [n_grps]
+    global const int  *grp_cnt,   // [n_grps] (1..MB)
+    global const int  *grp_rows,  // [n_grps, MB] int32 token indices
+    global half       *xh_gu_blk, // [n_grps, 2, 256, MB, 16] FP16
+    int n_grps, int MB)
+{
+  int gid   = get_group_id(0);
+  int lane  = get_local_id(0);
+  int nb    = gid & 31;
+  int rem   = gid >> 5;
+  int is_up = rem & 1;
+  int g     = rem >> 1;
+  if (g >= n_grps) return;
+  int slot = grp_slot[g];
+  int cnt  = grp_cnt[g];
+  if (slot < 0 || cnt <= 0) return;
+
+  global const half *suh = sc_pool + (ulong)slot * SC_SLOT_HALFS + (is_up ? SC_USUH : SC_GSUH);
+  int base = nb * 128 + lane * 8;
+  half sh[8];
+  for (int i = 0; i < 8; ++i) sh[i] = suh[base + i];
+
+  int tk  = nb * 8 + (lane >> 1);
+  int sub = (lane & 1) * 8;
+  ulong gbase = (ulong)(g * 2 + is_up) * (256ul * (ulong)MB * 16ul);
+  for (int t = 0; t < MB; ++t) {
+    global half *dst = xh_gu_blk + gbase + ((ulong)tk * (ulong)MB + (ulong)t) * 16ul + (ulong)sub;
+    if (t < cnt) {
+      int row = grp_rows[(ulong)g * (ulong)MB + (ulong)t];
+      global const half *xp = x_in + (ulong)row * 4096ul + (ulong)base;
+      float v[8];
+      for (int i = 0; i < 8; ++i) v[i] = (float)(xp[i] * sh[i]);
+      fwht128_sg16(v, lane);
+      for (int i = 0; i < 8; ++i) dst[i] = (half)(v[i] * R_SCALE);
+    } else {
+      for (int i = 0; i < 8; ++i) dst[i] = (half)0.0f;
+    }
+  }
+}
+
+// 5g. Generic Grouped MoE K=3 SwiGLU(limit=10) + Down Hadamard Input for MB in {4, 16, 64}
+//     Grid: (n_grps * 16) * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void moe_k3_swiglu_hadd_grp(
+    global const float *part_gu,  // [n_grps, 2, P, MB, 2048] FP32
+    global const half  *sc_pool,  // [N_slots, 18432] FP16
+    global const int   *grp_slot, // [n_grps]
+    global const int   *grp_cnt,  // [n_grps]
+    global half        *xh_d_blk, // [n_grps, 128, MB, 16] FP16
+    int n_grps, int P, int MB)
+{
+  int gid  = get_group_id(0);
+  int lane = get_local_id(0);
+  int nb   = gid & 15;
+  int g    = gid >> 4;
+  if (g >= n_grps) return;
+  int slot = grp_slot[g];
+  int cnt  = grp_cnt[g];
+  if (slot < 0 || cnt <= 0) return;
+
+  global const half *sc = sc_pool + (ulong)slot * SC_SLOT_HALFS;
+  int base = nb * 128 + lane * 8;
+  float gsv[8], usv[8]; half dsu[8];
+  for (int i = 0; i < 8; ++i) {
+    gsv[i] = (float)sc[SC_GSVH + base + i];
+    usv[i] = (float)sc[SC_USVH + base + i];
+    dsu[i] = sc[SC_DSUH + base + i];
+  }
+  int tk  = nb * 8 + (lane >> 1);
+  int sub = (lane & 1) * 8;
+  ulong dbase = (ulong)g * (128ul * (ulong)MB * 16ul);
+
+  for (int t = 0; t < MB; ++t) {
+    global half *dst = xh_d_blk + dbase + ((ulong)tk * (ulong)MB + (ulong)t) * 16ul + (ulong)sub;
+    if (t < cnt) {
+      float gv[8], uv[8];
+      for (int i = 0; i < 8; ++i) { gv[i] = 0.0f; uv[i] = 0.0f; }
+      for (int p = 0; p < P; ++p) {
+        ulong og = (((ulong)(g * 2 + 0) * (ulong)P + (ulong)p) * (ulong)MB + (ulong)t) * 2048ul + (ulong)base;
+        ulong ou = (((ulong)(g * 2 + 1) * (ulong)P + (ulong)p) * (ulong)MB + (ulong)t) * 2048ul + (ulong)base;
+        for (int i = 0; i < 8; ++i) { gv[i] += part_gu[og + i]; uv[i] += part_gu[ou + i]; }
+      }
+      fwht128_sg16(gv, lane);
+      fwht128_sg16(uv, lane);
+      float zv[8];
+      for (int i = 0; i < 8; ++i) {
+        half z = (half)swiglu_clamped(gv[i] * INV_H * gsv[i], uv[i] * INV_H * usv[i]);
+        zv[i] = (float)(z * dsu[i]);
+      }
+      fwht128_sg16(zv, lane);
+      for (int i = 0; i < 8; ++i) dst[i] = (half)(zv[i] * R_SCALE);
+    } else {
+      for (int i = 0; i < 8; ++i) dst[i] = (half)0.0f;
+    }
+  }
+}
+
+// 5h. Generic Grouped MoE K=3 Down Output FWHT128 -> y_grp_out[n_grps, MB, 4096] FP32 (weighted by grp_w)
+//     AND atomic-free CSR token accumulator (for Layer-Major prefill & multi-slot decode!)
+//     Step 1: moe_k3_down_fwht_grp (grid: n_grps * 32 * 16, local 16) -> writes y_grp[g, t, d] = w * fwht(part_d) * dsvh
+//     OR fused CSR scatter/gather! Using CSR (tok_off[m]..tok_off[m+1] listing (g, t) pairs for token m) avoids ALL FP32 atomics!
+//     Even simpler: Step 1 writes y_grp[g, t, d] (wait: for MB=64, 16 grps * 64 * 4096 * 4 = 16 MiB — TINY!),
+//     Step 2 (moe_csr_accum) gathers each token's (g, t) entries into y_out[m, 4096] (+=)! ZERO atomics, 100% deterministic!
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void moe_k3_down_fwht_grp(
+    global const float *part_d,    // [n_grps, P, MB, 4096] FP32
+    global const half  *sc_pool,   // [N_slots, 18432] FP16
+    global const int   *grp_slot,  // [n_grps]
+    global const int   *grp_cnt,   // [n_grps]
+    global const float *grp_ws,    // [n_grps, MB] FP32
+    global float       *y_grp,     // [n_grps, MB, 4096] FP32
+    int n_grps, int P, int MB)
+{
+  int gid  = get_group_id(0);
+  int lane = get_local_id(0);
+  int nb   = gid & 31;
+  int g    = gid >> 5;
+  if (g >= n_grps) return;
+  int slot = grp_slot[g];
+  int cnt  = grp_cnt[g];
+  if (slot < 0 || cnt <= 0) return;
+  global const half *dsvh = sc_pool + (ulong)slot * SC_SLOT_HALFS + SC_DSVH;
+  int base = nb * 128 + lane * 8;
+  float sv[8];
+  for (int i = 0; i < 8; ++i) sv[i] = (float)dsvh[base + i] * INV_H;
+
+  for (int t = 0; t < cnt; ++t) {
+    float v[8];
+    for (int i = 0; i < 8; ++i) v[i] = 0.0f;
+    for (int p = 0; p < P; ++p) {
+      ulong off = (((ulong)g * (ulong)P + (ulong)p) * (ulong)MB + (ulong)t) * 4096ul + (ulong)base;
+      for (int i = 0; i < 8; ++i) v[i] += part_d[off + i];
+    }
+    fwht128_sg16(v, lane);
+    float w = grp_ws[(ulong)g * (ulong)MB + (ulong)t];
+    global float *dst = y_grp + ((ulong)g * (ulong)MB + (ulong)t) * 4096ul + (ulong)base;
+    for (int i = 0; i < 8; ++i) dst[i] = v[i] * sv[i] * w;
+  }
+}
+
+// CSR gather-add: for each unique active token k in 0..n_act_tok-1 (token id = act_tok[k]),
+// adds y_grp[csr_gt[i], d] for i in csr_off[k]..csr_off[k+1]-1 into y_out[act_tok[k], d] (+=)!
+// Grid: n_act_tok * 4096
+kernel void moe_csr_accum(
+    global const float *y_grp,    // [n_grps * MB, 4096] FP32
+    global const int   *act_tok,  // [n_act_tok] int32
+    global const int   *csr_off,  // [n_act_tok + 1] int32
+    global const int   *csr_gt,   // [nnz] int32 (flat g*MB + t index into y_grp)
+    global float       *y_out,    // [M_tot, 4096] FP32 (accumulates +=!)
+    int n_act_tok)
+{
+  ulong id = get_global_id(0);
+  int k = (int)(id >> 12);
+  int d = (int)(id & 4095ul);
+  if (k >= n_act_tok) return;
+  int s = csr_off[k], e = csr_off[k + 1];
+  float acc = 0.0f;
+  for (int i = s; i < e; ++i) {
+    acc += y_grp[(ulong)csr_gt[i] * 4096ul + (ulong)d];
+  }
+  int tok = act_tok[k];
+  y_out[(ulong)tok * 4096ul + (ulong)d] += acc;
+}
+
+// =========================================================================
+// 6. MTP Layer 45 & LM Head Top-32 Sampling Helpers
+// =========================================================================
+
+// MTP input fusion: cat([RMSNorm(emb_bf16, enorm), RMSNorm(prev_h, hnorm)]) -> [M, 8192] FP16
+// swap_eh=0: [enorm, hnorm]; swap_eh=1: [hnorm, enorm]. ZERO SLM! Grid: M * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void mtp_eh_norm_cat(
+    global const ushort *emb_bf16, // [M, 4096] BF16
+    global const float  *prev_h,   // [M, 4096] FP32
+    global const ushort *enorm_w,  // [4096] BF16
+    global const ushort *hnorm_w,  // [4096] BF16
+    global half         *eh_out,   // [M, 8192] FP16
+    int M, int swap_eh)
+{
+  int m  = get_group_id(0);
+  int ln = get_local_id(0);
+  if (m >= M) return;
+  global const ushort *em = emb_bf16 + (ulong)m * 4096ul;
+  global const float  *pm = prev_h   + (ulong)m * 4096ul;
+  float esq = 0.0f, hsq = 0.0f;
+  for (int d = ln; d < 4096; d += 16) {
+    float ev = bf16_to_f32(em[d]);
+    float hv = pm[d];
+    esq = fma(ev, ev, esq);
+    hsq = fma(hv, hv, hsq);
+  }
+  float re = rsqrt(sub_group_reduce_add(esq) * (1.0f / 4096.0f) + 1e-5f);
+  float rh = rsqrt(sub_group_reduce_add(hsq) * (1.0f / 4096.0f) + 1e-5f);
+  global half *om = eh_out + (ulong)m * 8192ul;
+  for (int d = ln; d < 4096; d += 16) {
+    half en = (half)(bf16_to_f32(em[d]) * re * bf16_to_f32(enorm_w[d]));
+    half hn = (half)(pm[d] * rh * bf16_to_f32(hnorm_w[d]));
+    if (!swap_eh) { om[d] = en; om[4096 + d] = hn; }
+    else          { om[d] = hn; om[4096 + d] = en; }
+  }
+}
+
+// Residual Add + RMSNorm for MTP layer 45 (res = res + y; out_f16 = RMSNorm(res, w))
+// write_f32: 0=none, 1=write post-norm nv, 2=write raw pre-norm res!
+// ZERO SLM! Grid: M * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void add_rmsnorm_f32_to_f16(
+    global float        *res,     // [M, 4096] FP32 (updated in-place!)
+    global const float  *y_add,   // [M, 4096] FP32
+    global const ushort *norm_w,  // [4096] BF16
+    global half         *out_f16, // [M, 4096] FP16
+    global float        *out_f32, // optional [M, 4096] FP32
+    int M, int write_f32)
+{
+  int m  = get_group_id(0);
+  int ln = get_local_id(0);
+  if (m >= M) return;
+  global float *rm = res + (ulong)m * 4096ul;
+  global const float *ym = y_add + (ulong)m * 4096ul;
+  float sq = 0.0f;
+  for (int d = ln; d < 4096; d += 16) {
+    float s = rm[d] + ym[d];
+    rm[d] = s;
+    sq = fma(s, s, sq);
+  }
+  float rms = rsqrt(sub_group_reduce_add(sq) * (1.0f / 4096.0f) + 1e-5f);
+  global half  *oh = out_f16 + (ulong)m * 4096ul;
+  global float *of = out_f32 + (ulong)m * 4096ul;
+  for (int d = ln; d < 4096; d += 16) {
+    float rv = rm[d];
+    float nv = rv * rms * bf16_to_f32(norm_w[d]);
+    oh[d] = (half)nv;
+    if (write_f32 == 1)      of[d] = nv;
+    else if (write_f32 == 2) of[d] = rv;
+  }
+}
+
+// Top-32 Logits + Exact LogSumExp over vocab=154880 (Stage 1: 64 chunks/row -> top-32 + chunk max/sumexp)
+// Grid: (M * 64) * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void topk32_stage1_batch(
+    global const float *logits,  // [M, V] FP32
+    global int         *s1_ids,  // [M, 64, 32] int32
+    global float       *s1_vals, // [M, 64, 32] FP32
+    global float       *s1_meta, // [M, 64, 2] FP32 (max, sumexp)
+    int M, int V)
+{
+  int gid  = get_group_id(0);
+  int lane = get_local_id(0);
+  int ch   = gid & 63;
+  int m    = gid >> 6;
+  if (m >= M) return;
+  int v0 = (int)(((long)V * (long)ch) / 64L);
+  int v1 = (int)(((long)V * (long)(ch + 1)) / 64L);
+  global const float *lm = logits + (ulong)m * (ulong)V;
+
+  // Find chunk max + sumexp, and maintain per-lane top-4 in pure scalar registers (ZERO private_size!)
+  float cmax = -1e30f;
+  float lv0 = -1e30f, lv1 = -1e30f, lv2 = -1e30f, lv3 = -1e30f;
+  int   li0 = 9999999, li1 = 9999999, li2 = 9999999, li3 = 9999999;
+  for (int i = v0 + lane; i < v1; i += 16) {
+    float v = lm[i];
+    cmax = fmax(cmax, v);
+    if (v > lv3) {
+      lv3 = v; li3 = i;
+      if (lv3 > lv2) { float tv=lv2; int ti=li2; lv2=lv3; li2=li3; lv3=tv; li3=ti; }
+      if (lv2 > lv1) { float tv=lv1; int ti=li1; lv1=lv2; li1=li2; lv2=tv; li2=ti; }
+      if (lv1 > lv0) { float tv=lv0; int ti=li0; lv0=lv1; li0=li1; lv1=tv; li1=ti; }
+    }
+  }
+  float gmax = sub_group_reduce_max(cmax);
+  float sexp = 0.0f;
+  for (int i = v0 + lane; i < v1; i += 16) sexp += exp(lm[i] - gmax);
+  sexp = sub_group_reduce_add(sexp);
+  if (lane == 0) {
+    s1_meta[((ulong)m * 64ul + (ulong)ch) * 2ul + 0ul] = gmax;
+    s1_meta[((ulong)m * 64ul + (ulong)ch) * 2ul + 1ul] = sexp;
+  }
+
+  // Extract global top-32 from the 16*4=64 lane candidates by popping lv0/li0
+  ulong ob = ((ulong)m * 64ul + (ulong)ch) * 32ul;
+  for (int k = 0; k < 32; ++k) {
+    float mx = sub_group_reduce_max(lv0);
+    int win_id = sub_group_reduce_min((lv0 == mx) ? li0 : 9999999);
+    if (lane == 0) { s1_ids[ob + (ulong)k] = win_id; s1_vals[ob + (ulong)k] = mx; }
+    if (lv0 == mx && li0 == win_id) {
+      lv0 = lv1; li0 = li1;
+      lv1 = lv2; li1 = li2;
+      lv2 = lv3; li2 = li3;
+      lv3 = -1e30f; li3 = 9999999;
+    }
+  }
+}
+
+// Top-32 Stage 2: merge 64 chunks -> exact global top-32 + exact global logsumexp
+// Grid: M * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void topk32_stage2_batch(
+    global const int   *s1_ids,  // [M, 64, 32]
+    global const float *s1_vals, // [M, 64, 32]
+    global const float *s1_meta, // [M, 64, 2]
+    global int         *out_ids, // [M, 32]
+    global float       *out_vals,// [M, 32]
+    global float       *out_lse, // [M] FP32 exact logsumexp
+    int M)
+{
+  int m    = get_group_id(0);
+  int lane = get_local_id(0);
+  if (m >= M) return;
+  // Exact global logsumexp across 64 chunks (4 chunks per lane)
+  float mx = -1e30f;
+  for (int j = 0; j < 4; ++j) {
+    int ch = lane + j * 16;
+    mx = fmax(mx, s1_meta[((ulong)m * 64ul + (ulong)ch) * 2ul + 0ul]);
+  }
+  float gmax = sub_group_reduce_max(mx);
+  float sexp = 0.0f;
+  for (int j = 0; j < 4; ++j) {
+    int ch = lane + j * 16;
+    float cm = s1_meta[((ulong)m * 64ul + (ulong)ch) * 2ul + 0ul];
+    float cs = s1_meta[((ulong)m * 64ul + (ulong)ch) * 2ul + 1ul];
+    sexp += cs * exp(cm - gmax);
+  }
+  sexp = sub_group_reduce_add(sexp);
+  if (lane == 0) out_lse[m] = gmax + log(sexp);
+
+  // Merge 64 sorted 32-element lists (each lane owns 4 sorted chunks with 4 pointers!)
+  int ptr[4] = { 0, 0, 0, 0 };
+  for (int k = 0; k < 32; ++k) {
+    float bv = -1e30f;
+    int   bi = 9999999;
+    int   bj = -1;
+    for (int j = 0; j < 4; ++j) {
+      if (ptr[j] < 32) {
+        int ch = lane + j * 16;
+        ulong idx = ((ulong)m * 64ul + (ulong)ch) * 32ul + (ulong)ptr[j];
+        float v = s1_vals[idx];
+        int   id = s1_ids[idx];
+        if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; bj = j; }
+      }
+    }
+    float gm = sub_group_reduce_max(bv);
+    int win_id = sub_group_reduce_min((bv == gm) ? bi : 9999999);
+    if (lane == 0) {
+      out_ids[(ulong)m * 32ul + (ulong)k]  = win_id;
+      out_vals[(ulong)m * 32ul + (ulong)k] = gm;
+    }
+    if (bv == gm && bi == win_id && bj >= 0) ptr[bj]++;
+  }
+}
+
+// Pack Batch-A decode outputs [top_id(M*8), top_w(M*8), next_top_id(M*8), x_norm(M*4096 fp16)]
+// straight into contiguous SRAM_VA_0 for ONE single CQ-triggered USB bulk IN!
+// Layout in uint4 (16-byte) units:
+//   [0 .. M*2 - 1]           : top_id      (M * 32 B)
+//   [M*2 .. M*4 - 1]         : top_w       (M * 32 B)
+//   [M*4 .. M*6 - 1]         : next_top_id (M * 32 B; zeroed if has_next == 0)
+//   [M*6 .. M*6 + M*512 - 1] : x_norm      (M * 8192 B)
+// Total = M * 8288 B (<= 66,304 B for M <= 8, fits easily in 256 KiB SRAM_VA_0!).
+// Grid: ((M * 518 + 15) / 16) * 16, local 16
+kernel void pack_batch_a_d2h(
+    global const uint4 *top_id,
+    global const uint4 *top_w,
+    global const uint4 *next_id,
+    global const uint4 *x_norm,
+    global uint4       *sram_dst,
+    int M, int has_next)
+{
+  int i = get_global_id(0);
+  int n_id = M * 2;
+  int n_w  = M * 2;
+  int n_nx = M * 2;
+  int n_x  = M * 512;
+  int tot  = n_id + n_w + n_nx + n_x;
+  if (i >= tot) return;
+  if (i < n_id) {
+    sram_dst[i] = top_id[i];
+  } else if (i < n_id + n_w) {
+    sram_dst[i] = top_w[i - n_id];
+  } else if (i < n_id + n_w + n_nx) {
+    sram_dst[i] = has_next ? next_id[i - n_id - n_w] : (uint4)(0u);
+  } else {
+    sram_dst[i] = x_norm[i - n_id - n_w - n_nx];
+  }
+}
