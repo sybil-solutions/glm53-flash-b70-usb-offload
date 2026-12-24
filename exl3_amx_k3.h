@@ -533,7 +533,8 @@ struct Exl3AmxK3Pf {
   }
 
   void worker_loop(int w) {
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    // Keep SME workers below QOS_CLASS_USER_INTERACTIVE so main USB4/BCS0 thread NEVER gets preempted on M4 P-cores!
+    pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
     WorkerState &ws = *wstates[w];
     for (;;) {
       std::shared_ptr<PendingBatch> batch;
@@ -579,7 +580,8 @@ struct Exl3AmxK3Pf {
     }
   }
 
-  void init(int n_w = 8) {
+  void init(int n_w = 6) {
+    if (const char *s = getenv("GLM53_AMX_THREADS")) n_w = atoi(s);
     n_workers = std::clamp(n_w, 1, 10);
     for (int i = 0; i < N_ROW_LOCKS; ++i) row_locks[i].clear();
     wstates.resize((size_t)n_workers);

@@ -101,6 +101,20 @@ double      b70_submit_recorded(B70Ctx *ctx, const B70Recorded *rec, double time
 // receive payload via 700 MB/s bulk IN, and confirm fence (optional via B70_SKIP_D2H_FENCE)!
 double      b70_submit_recorded_and_d2h(B70Ctx *ctx, const B70Recorded *rec, void *d2h_dst, size_t d2h_bytes, double timeout_s);
 
+// Hardware-concurrent Xe2 Battlemage BCS0 (0x22000) Blitter Copy Engine API (Sprint 10)
+int      b70_has_bcs(B70Ctx *ctx);
+uint32_t b70_ccs_seq(B70Ctx *ctx);
+uint32_t b70_bcs_seq(B70Ctx *ctx);
+int      b70_bcs_wait(B70Ctx *ctx, double timeout_s);
+int      b70_bcs_h2d_nowait(B70Ctx *ctx, uint64_t dst_va, const void *host_src, size_t len,
+                            uint32_t wait_ccs_seq, int use_mega, uint32_t *bcs_seq_out);
+int      b70_bcs_h2d_pair_nowait(B70Ctx *ctx,
+                                 uint64_t dst1, const void *src1, size_t len1,
+                                 uint64_t dst2, const void *src2, size_t len2,
+                                 uint32_t wait_ccs_seq, uint32_t *bcs_seq_out);
+int      b70_bcs_d2h(B70Ctx *ctx, uint64_t src_va, void *host_dst, size_t len, uint32_t wait_ccs_seq);
+void     b70_batch_wait_bcs(B70Ctx *ctx, uint32_t bcs_seq);
+
 #ifdef __cplusplus
 }
 #endif

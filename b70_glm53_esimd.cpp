@@ -457,12 +457,142 @@ DEF_DPAS_KERNEL(EsimdDpasK3MB8,  3, 8,  2)
 DEF_DPAS_KERNEL(EsimdDpasK4MB4,  4, 4,  2)
 DEF_DPAS_KERNEL(EsimdDpasK4MB8,  4, 8,  2)
 DEF_DPAS_KERNEL(EsimdDpasK4MB64, 4, 64, 1)
+DEF_DPAS_KERNEL(EsimdDpasK4MB32NT2, 4, 32, 2)
 DEF_DPAS_KERNEL(EsimdDpasK5MB4,  5, 4,  2)
 DEF_DPAS_KERNEL(EsimdDpasK5MB8,  5, 8,  2)
 DEF_DPAS_KERNEL(EsimdDpasK5MB32, 5, 32, 1)
 DEF_DPAS_KERNEL(EsimdDpasK5MB64, 5, 64, 1)
+DEF_DPAS_KERNEL(EsimdDpasK5MB32NT2, 5, 32, 2)
 DEF_DPAS_KERNEL(EsimdDpasK6MB4,  6, 4,  2)
 DEF_DPAS_KERNEL(EsimdDpasK6MB8,  6, 8,  2)
+
+// =========================================================================
+// 3b. Sprint 10D: Two-Stage EXL3 Dequant -> Pre-VNNI FP16 + Pure XMX DPAS 32x32 GEMM!
+//     Eliminates 16x redundant EXL3 trellis bit-unpacking for large M (M = 1024 prefill)!
+// =========================================================================
+template <int K>
+struct EsimdDequantExl3Vnni {
+  static constexpr int W = Geo<K>::WORDS, D = Geo<K>::D, G = Geo<K>::G, V = Geo<K>::V;
+  static constexpr bool PLANAR = (D > 1);
+  const uint32_t* tr; // [K/16, N_tot/16, W]
+  fp16* W_vnni;       // [N_slice/32, K/16, 512] pair-interleaved pre-VNNI DPAS B layout (1 KiB contiguous per r!)
+  int K_dim, N_tot, n_tile_off, n_tiles_slice;
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    int id = it.get_global_id(0);
+    int tk = K_dim >> 4;
+    int tiles_n_tot = N_tot >> 4;
+    int nt_local = id % n_tiles_slice;
+    int r_blk    = id / n_tiles_slice;
+    int r0 = r_blk * 4;
+    if (r0 >= tk) return;
+    int r1 = r0 + 4; if (r1 > tk) r1 = tk;
+    int nt_glob = n_tile_off + nt_local;
+    int pair = nt_local >> 1;
+    int half_i = nt_local & 1;
+    fp16* dst_base = W_vnni + (size_t)pair * (size_t)tk * 512u + (size_t)half_i * 256u;
+    for (int r = r0; r < r1; ++r) {
+      size_t t0 = (size_t)r * tiles_n_tot + nt_glob;
+      simd<uint32_t, W> dw, dwprev;
+      load_words<1, W>(tr + t0 * W, dw, dwprev);
+      if constexpr (PLANAR) { planarize<1, D, G>(dw); planarize<1, D, G>(dwprev); }
+      simd<fp16, 256> Bv;
+      if constexpr (K == 4) EsimdDpasStream<4, 64, 1>::build_k4(dw, dwprev, Bv);
+      else if constexpr (V == 32 && PLANAR) EsimdDpasStream<K, 64, 1>::template build_v32<0>(dw, dwprev, Bv);
+      else EsimdDpasStream<K, 64, 1>::template build<0>(dw, dwprev, Bv);
+      block_store<fp16, 256>(dst_base + (size_t)r * 512u, Bv);
+    }
+  }
+};
+#define DEF_DEQ_KERNEL(NAME, KBITS) \
+struct NAME { \
+  const uint32_t* tr; fp16* W_vnni; int K_dim, N_tot, n_tile_off, n_tiles_slice; \
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL { \
+    EsimdDequantExl3Vnni<KBITS>{tr, W_vnni, K_dim, N_tot, n_tile_off, n_tiles_slice}(it); \
+  } \
+};
+DEF_DEQ_KERNEL(EsimdDequantK3Vnni, 3)
+DEF_DEQ_KERNEL(EsimdDequantK4Vnni, 4)
+DEF_DEQ_KERNEL(EsimdDequantK5Vnni, 5)
+
+// Pure XMX DPAS 32x32 GEMM consuming pair-interleaved W_vnni[N_slice/32, K/16, 512] and blocked xh_blk[K/16, Mp, 16]!
+// Software-pipelined B0/B1 prefetch (1 KiB contiguous!) overlaps L2 load latency behind all 8 DPAS instructions!
+// Uses 2D L2-swizzled super-tiles (8 N-strips x all M-blocks) for massive L2 cache reuse across Xe-cores!
+// Grid 1D = (n_tiles_slice / 2) * (Mp / 32)
+struct EsimdGemmVnni32x32 {
+  const fp16* xh_blk; // [K/16, Mp, 16] FP16
+  const fp16* W_vnni; // [N_slice/32, K/16, 512] FP16 pre-VNNI
+  float* part;        // [M, N_tot] FP32
+  int M, K_dim, N_tot, Mp, n_tile_off, n_tiles_slice;
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    int id = it.get_global_id(0);
+    int n_strips = n_tiles_slice >> 1; // 32 cols per strip
+    int m_blocks = Mp >> 5;            // 32 rows per block
+    constexpr int SW_N = 8;
+    int sn_groups = (n_strips + SW_N - 1) / SW_N;
+    int tiles_per_band = SW_N * m_blocks;
+    int sg = id / tiles_per_band;
+    int rem = id % tiles_per_band;
+    int sw_w = n_strips - sg * SW_N;
+    if (sw_w > SW_N) sw_w = SW_N;
+    if (sg >= sn_groups) return;
+    int mb = rem / sw_w;
+    int ns = sg * SW_N + (rem % sw_w);
+    int m0 = mb * 32;
+    int nt_loc = ns * 2;
+    if (m0 >= M || nt_loc >= n_tiles_slice) return;
+    int mrows = M - m0; if (mrows > 32) mrows = 32;
+
+    int tk = K_dim >> 4;
+    const fp16* Wp = W_vnni + (size_t)ns * (size_t)tk * 512u;
+
+    simd<float, 128> c00 = 0.0f, c01 = 0.0f, c02 = 0.0f, c03 = 0.0f;
+    simd<float, 128> c10 = 0.0f, c11 = 0.0f, c12 = 0.0f, c13 = 0.0f;
+
+    // Software-pipelined B prefetch: load B0/B1 of r=0 before loop, then prefetch B_next while DPAS runs!
+    simd<fp16, 256> B0 = block_load<fp16, 256>(Wp);
+    simd<fp16, 256> B1 = block_load<fp16, 256>(Wp + 256u);
+    for (int r = 0; r < tk; ++r) {
+      const fp16* xbase = xh_blk + ((size_t)r * Mp + m0) * 16u;
+      simd<fp16, 256> A01 = block_load<fp16, 256>(xbase);
+      simd<fp16, 256> A23 = block_load<fp16, 256>(xbase + 256u);
+      simd<fp16, 256> B0n, B1n;
+      if (r + 1 < tk) {
+        const fp16* Wn = Wp + (size_t)(r + 1) * 512u;
+        B0n = block_load<fp16, 256>(Wn);
+        B1n = block_load<fp16, 256>(Wn + 256u);
+      }
+      simd<fp16, 128> A0 = A01.select<128, 1>(0);
+      simd<fp16, 128> A1 = A01.select<128, 1>(128);
+      simd<fp16, 128> A2 = A23.select<128, 1>(0);
+      simd<fp16, 128> A3 = A23.select<128, 1>(128);
+      c00 = xmx::dpas<8, 8, float, float, fp16, fp16>(c00, B0, A0);
+      c10 = xmx::dpas<8, 8, float, float, fp16, fp16>(c10, B1, A0);
+      c01 = xmx::dpas<8, 8, float, float, fp16, fp16>(c01, B0, A1);
+      c11 = xmx::dpas<8, 8, float, float, fp16, fp16>(c11, B1, A1);
+      c02 = xmx::dpas<8, 8, float, float, fp16, fp16>(c02, B0, A2);
+      c12 = xmx::dpas<8, 8, float, float, fp16, fp16>(c12, B1, A2);
+      c03 = xmx::dpas<8, 8, float, float, fp16, fp16>(c03, B0, A3);
+      c13 = xmx::dpas<8, 8, float, float, fp16, fp16>(c13, B1, A3);
+      B0 = B0n;
+      B1 = B1n;
+    }
+    int n_col0 = (n_tile_off + nt_loc) * 16;
+#define STORE8(RBASE, V0, V1) do { \
+      for (int m = 0; m < 8; ++m) { \
+        if ((RBASE) + m < mrows) { \
+          float* dst = part + (size_t)(m0 + (RBASE) + m) * N_tot + n_col0; \
+          block_store<float, 16>(dst,      (V0).template select<16, 1>(m * 16)); \
+          block_store<float, 16>(dst + 16, (V1).template select<16, 1>(m * 16)); \
+        } \
+      } \
+    } while (0)
+    STORE8(0,  c00, c10);
+    STORE8(8,  c01, c11);
+    STORE8(16, c02, c12);
+    STORE8(24, c03, c13);
+#undef STORE8
+  }
+};
 
 // =========================================================================
 // 4. GLM-5.3-Flash K=3 Grouped MoE Kernels (Decode M=1, Multi-Slot MB=4, Prefill MB=16 & MB=64!)
@@ -792,6 +922,50 @@ struct EsimdF16Gemm2D64x16 {
   }
 };
 
+struct EsimdF16Gemm2D64x16OutF16 {
+  const fp16* W; const fp16* X; fp16* Y; int M, K_dim, N_dim;
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    int id = it.get_global_id(0);
+    int n_tiles = (N_dim + 15) >> 4;
+    int nt = id % n_tiles;
+    int mb = id / n_tiles;
+    int n0 = nt * 16;
+    int m0 = mb * 64;
+    if (m0 >= M || n0 >= N_dim) return;
+    int mrows = M - m0; if (mrows > 64) mrows = 64;
+    int nc = N_dim - n0; if (nc > 16) nc = 16;
+
+    const uint32_t* W32 = reinterpret_cast<const uint32_t*>(W);
+    const unsigned w_bytes_m1 = (unsigned)(K_dim * 2 - 1);
+    const unsigned n_rows_m1  = (unsigned)(N_dim - 1);
+    const unsigned m_rows_m1  = (unsigned)(M - 1);
+
+    simd<float, 64 * 16> acc = 0.0f;
+    for (int k0 = 0; k0 < K_dim; k0 += 32) {
+      int kx = k0 >> 1;
+      simd<uint32_t, 128> b0 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(W32, w_bytes_m1, n_rows_m1, w_bytes_m1, kx,     n0);
+      simd<uint32_t, 128> b1 = exp_esimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(W32, w_bytes_m1, n_rows_m1, w_bytes_m1, kx + 8, n0);
+      simd<fp16, 256> B0 = b0.template bit_cast_view<fp16>().read();
+      simd<fp16, 256> B1 = b1.template bit_cast_view<fp16>().read();
+      for (int rb = 0; rb < 8; ++rb) {
+        int rbase = rb * 8;
+        if (rbase >= mrows) break;
+        simd<fp16, 256> A01 = exp_esimd::lsc_load_2d<fp16, 16, 8, 2, false, false>(X, w_bytes_m1, m_rows_m1, w_bytes_m1, k0, m0 + rbase);
+        simd<fp16, 128> A0 = A01.template select<128, 1>(0);
+        simd<fp16, 128> A1 = A01.template select<128, 1>(128);
+        auto c = acc.template select<128, 1>(rbase * 16);
+        simd<float, 128> t = xmx::dpas<8, 8, float, float, fp16, fp16>(simd<float, 128>(c), B0, A0);
+        c = xmx::dpas<8, 8, float, float, fp16, fp16>(t, B1, A1);
+      }
+    }
+    for (int m = 0; m < mrows; ++m) {
+      simd<fp16, 16> vh = convert<fp16>(simd<float, 16>(acc.template select<16, 1>(m * 16)));
+      if (nc == 16) block_store<fp16, 16>(Y + (size_t)(m0 + m) * N_dim + n0, vh);
+      else for (int n = 0; n < nc; ++n) Y[(size_t)(m0 + m) * N_dim + n0 + n] = vh[n];
+    }
+  }
+};
+
 // =========================================================================
 // 5b. High-Occupancy M=1 FP16 Vector GEMV (8 output rows/thread, K-split P -> 400+ GB/s on small N!)
 //     Handles f_a (4K->128), f_b (128->8K), g_a, g_b, b_proj (4K->64), router_w (4K->288), wk, weights_proj!
@@ -920,6 +1094,40 @@ struct EsimdMlaHeadGemm32x32 {
 // 7. 4-Col GRF-Resident KDA Delta Prefill (64 heads x 128 dim, per-K-dim decay!)
 //    Grid 1D = 64 * 32 = 2048 threads (64 threads/Xe-core). Holds S[128, 4] in 32 GRFs -> ZERO spills!
 // =========================================================================
+static ESIMD_INLINE simd<float, 4> kda_dot4(
+    const simd<float, 128>& v,
+    const simd<float, 128>& x0, const simd<float, 128>& x1,
+    const simd<float, 128>& x2, const simd<float, 128>& x3)
+{
+  simd<float, 128> p0 = v * x0, p1 = v * x1, p2 = v * x2, p3 = v * x3;
+  simd<float, 64>  a0 = p0.select<64,1>(0) + p0.select<64,1>(64);
+  simd<float, 64>  a1 = p1.select<64,1>(0) + p1.select<64,1>(64);
+  simd<float, 64>  a2 = p2.select<64,1>(0) + p2.select<64,1>(64);
+  simd<float, 64>  a3 = p3.select<64,1>(0) + p3.select<64,1>(64);
+  simd<float, 32>  b0 = a0.select<32,1>(0) + a0.select<32,1>(32);
+  simd<float, 32>  b1 = a1.select<32,1>(0) + a1.select<32,1>(32);
+  simd<float, 32>  b2 = a2.select<32,1>(0) + a2.select<32,1>(32);
+  simd<float, 32>  b3 = a3.select<32,1>(0) + a3.select<32,1>(32);
+  simd<float, 16>  c0 = b0.select<16,1>(0) + b0.select<16,1>(16);
+  simd<float, 16>  c1 = b1.select<16,1>(0) + b1.select<16,1>(16);
+  simd<float, 16>  c2 = b2.select<16,1>(0) + b2.select<16,1>(16);
+  simd<float, 16>  c3 = b3.select<16,1>(0) + b3.select<16,1>(16);
+  simd<float, 8>   d0 = c0.select<8,1>(0)  + c0.select<8,1>(8);
+  simd<float, 8>   d1 = c1.select<8,1>(0)  + c1.select<8,1>(8);
+  simd<float, 8>   d2 = c2.select<8,1>(0)  + c2.select<8,1>(8);
+  simd<float, 8>   d3 = c3.select<8,1>(0)  + c3.select<8,1>(8);
+  simd<float, 4>   e0 = d0.select<4,1>(0)  + d0.select<4,1>(4);
+  simd<float, 4>   e1 = d1.select<4,1>(0)  + d1.select<4,1>(4);
+  simd<float, 4>   e2 = d2.select<4,1>(0)  + d2.select<4,1>(4);
+  simd<float, 4>   e3 = d3.select<4,1>(0)  + d3.select<4,1>(4);
+  simd<float, 4> res;
+  res[0] = (float(e0[0]) + float(e0[1])) + (float(e0[2]) + float(e0[3]));
+  res[1] = (float(e1[0]) + float(e1[1])) + (float(e1[2]) + float(e1[3]));
+  res[2] = (float(e2[0]) + float(e2[1])) + (float(e2[2]) + float(e2[3]));
+  res[3] = (float(e3[0]) + float(e3[1])) + (float(e3[2]) + float(e3[3]));
+  return res;
+}
+
 struct EsimdKdaDeltaPrefill4 {
   const float* qkv_norm_m; // [M, 24576] FP32 (q[8192] L2-normed * 1/sqrt(128) | k[8192] L2-normed | v[8192])
   const float* decay_m;    // [M, 8192]  FP32 (exp(-5.0 / (1 + exp(-exp(A_log) * (f + dt_bias)))))
@@ -935,10 +1143,16 @@ struct EsimdKdaDeltaPrefill4 {
     int j0 = cb * 4;
 
     simd<float, 128> S0, S1, S2, S3;
-    float* Sp = S_all + (size_t)h * 16384u + j0;
-    for (int r = 0; r < 128; ++r) {
-      simd<float, 4> row = block_load<float, 4>(Sp + (size_t)r * 128u);
-      S0[r] = row[0]; S1[r] = row[1]; S2[r] = row[2]; S3[r] = row[3];
+    float* Sh = S_all + (size_t)h * 16384u;
+    const unsigned s_bytes_m1 = 128u * 4u - 1u;
+    // 4 x 2D-LSC transposed loads (each loads 32 rows x 4 cols -> [4, 32] transposed!) vs 128 scalar loads!
+#pragma unroll
+    for (int rb = 0; rb < 4; ++rb) {
+      simd<float, 128> blk = exp_esimd::lsc_load_2d<float, 4, 32, 1, true, false>(Sh, s_bytes_m1, 127u, s_bytes_m1, j0, rb * 32);
+      S0.select<32, 1>(rb * 32) = blk.select<32, 1>(0);
+      S1.select<32, 1>(rb * 32) = blk.select<32, 1>(32);
+      S2.select<32, 1>(rb * 32) = blk.select<32, 1>(64);
+      S3.select<32, 1>(rb * 32) = blk.select<32, 1>(96);
     }
 
     for (int m = 0; m < M; ++m) {
@@ -947,36 +1161,88 @@ struct EsimdKdaDeltaPrefill4 {
       simd<float, 128> kv = block_load<float, 128>(qkv + 8192u + h * 128u);
       simd<float, 128> gv = block_load<float, 128>(decay_m + (size_t)m * 8192u + h * 128u);
       float beta_h = beta_m[(size_t)m * 64u + h];
+      simd<float, 4> vv = block_load<float, 4>(qkv + 16384u + h * 128u + j0);
 
       S0 *= gv; S1 *= gv; S2 *= gv; S3 *= gv;
-
-      float p0 = reduce<float>(kv * S0, std::plus<>{});
-      float p1 = reduce<float>(kv * S1, std::plus<>{});
-      float p2 = reduce<float>(kv * S2, std::plus<>{});
-      float p3 = reduce<float>(kv * S3, std::plus<>{});
-
-      simd<float, 4> vv = block_load<float, 4>(qkv + 16384u + h * 128u + j0);
-      float d0 = (float(vv[0]) - p0) * beta_h;
-      float d1 = (float(vv[1]) - p1) * beta_h;
-      float d2 = (float(vv[2]) - p2) * beta_h;
-      float d3 = (float(vv[3]) - p3) * beta_h;
-      S0 += kv * d0;
-      S1 += kv * d1;
-      S2 += kv * d2;
-      S3 += kv * d3;
-
-      simd<float, 4> outv;
-      outv[0] = reduce<float>(qv * S0, std::plus<>{});
-      outv[1] = reduce<float>(qv * S1, std::plus<>{});
-      outv[2] = reduce<float>(qv * S2, std::plus<>{});
-      outv[3] = reduce<float>(qv * S3, std::plus<>{});
+      simd<float, 4> pv = kda_dot4(kv, S0, S1, S2, S3);
+      simd<float, 4> dv = (vv - pv) * beta_h;
+      S0 += kv * float(dv[0]);
+      S1 += kv * float(dv[1]);
+      S2 += kv * float(dv[2]);
+      S3 += kv * float(dv[3]);
+      simd<float, 4> outv = kda_dot4(qv, S0, S1, S2, S3);
       block_store<float, 4>(out_raw_m + (size_t)m * 8192u + h * 128u + j0, outv);
     }
 
+    float* Sp = Sh + j0;
     for (int r = 0; r < 128; ++r) {
       simd<float, 4> row;
       row[0] = S0[r]; row[1] = S1[r]; row[2] = S2[r]; row[3] = S3[r];
       block_store<float, 4>(Sp + (size_t)r * 128u, row);
+    }
+  }
+};
+
+struct EsimdKdaDeltaPrefill8 {
+  const float* qkv_norm_m;
+  const float* decay_m;
+  const float* beta_m;
+  float* S_all;
+  float* out_raw_m;
+  int M;
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    int id = it.get_global_id(0);
+    int cb = id & 15;
+    int h  = id >> 4;
+    if (h >= 64) return;
+    int j0 = cb * 8;
+
+    simd<float, 128> S0, S1, S2, S3, S4, S5, S6, S7;
+    float* Sh = S_all + (size_t)h * 16384u;
+    const unsigned s_bytes_m1 = 128u * 4u - 1u;
+#pragma unroll
+    for (int rb = 0; rb < 4; ++rb) {
+      simd<float, 128> b0 = exp_esimd::lsc_load_2d<float, 4, 32, 1, true, false>(Sh, s_bytes_m1, 127u, s_bytes_m1, j0,     rb * 32);
+      simd<float, 128> b1 = exp_esimd::lsc_load_2d<float, 4, 32, 1, true, false>(Sh, s_bytes_m1, 127u, s_bytes_m1, j0 + 4, rb * 32);
+      S0.select<32, 1>(rb * 32) = b0.select<32, 1>(0);
+      S1.select<32, 1>(rb * 32) = b0.select<32, 1>(32);
+      S2.select<32, 1>(rb * 32) = b0.select<32, 1>(64);
+      S3.select<32, 1>(rb * 32) = b0.select<32, 1>(96);
+      S4.select<32, 1>(rb * 32) = b1.select<32, 1>(0);
+      S5.select<32, 1>(rb * 32) = b1.select<32, 1>(32);
+      S6.select<32, 1>(rb * 32) = b1.select<32, 1>(64);
+      S7.select<32, 1>(rb * 32) = b1.select<32, 1>(96);
+    }
+
+    for (int m = 0; m < M; ++m) {
+      const float* qkv = qkv_norm_m + (size_t)m * 24576u;
+      simd<float, 128> kv = block_load<float, 128>(qkv + 8192u + h * 128u);
+      simd<float, 128> gv = block_load<float, 128>(decay_m + (size_t)m * 8192u + h * 128u);
+      float beta_h = beta_m[(size_t)m * 64u + h];
+      simd<float, 8> vv = block_load<float, 8>(qkv + 16384u + h * 128u + j0);
+
+      S0 *= gv; S1 *= gv; S2 *= gv; S3 *= gv;
+      S4 *= gv; S5 *= gv; S6 *= gv; S7 *= gv;
+      simd<float, 4> p03 = kda_dot4(kv, S0, S1, S2, S3);
+      simd<float, 4> p47 = kda_dot4(kv, S4, S5, S6, S7);
+      simd<float, 4> d03 = (vv.select<4, 1>(0) - p03) * beta_h;
+      simd<float, 4> d47 = (vv.select<4, 1>(4) - p47) * beta_h;
+      S0 += kv * float(d03[0]); S1 += kv * float(d03[1]); S2 += kv * float(d03[2]); S3 += kv * float(d03[3]);
+      S4 += kv * float(d47[0]); S5 += kv * float(d47[1]); S6 += kv * float(d47[2]); S7 += kv * float(d47[3]);
+
+      simd<float, 128> qv = block_load<float, 128>(qkv + h * 128u);
+      simd<float, 8> outv;
+      outv.select<4, 1>(0) = kda_dot4(qv, S0, S1, S2, S3);
+      outv.select<4, 1>(4) = kda_dot4(qv, S4, S5, S6, S7);
+      block_store<float, 8>(out_raw_m + (size_t)m * 8192u + h * 128u + j0, outv);
+    }
+
+    float* Sp = Sh + j0;
+    for (int r = 0; r < 128; ++r) {
+      simd<float, 8> row;
+      row[0] = S0[r]; row[1] = S1[r]; row[2] = S2[r]; row[3] = S3[r];
+      row[4] = S4[r]; row[5] = S5[r]; row[6] = S6[r]; row[7] = S7[r];
+      block_store<float, 8>(Sp + (size_t)r * 128u, row);
     }
   }
 };
@@ -1588,6 +1854,8 @@ INST_KERNEL(EsimdDpasK4MB4)
 INST_KERNEL(EsimdDpasK4MB8)
 #elif defined(K_EsimdDpasK4MB64)
 INST_KERNEL(EsimdDpasK4MB64)
+#elif defined(K_EsimdDpasK4MB32NT2)
+INST_KERNEL(EsimdDpasK4MB32NT2)
 #elif defined(K_EsimdDpasK5MB4)
 INST_KERNEL(EsimdDpasK5MB4)
 #elif defined(K_EsimdDpasK5MB8)
@@ -1596,10 +1864,20 @@ INST_KERNEL(EsimdDpasK5MB8)
 INST_KERNEL(EsimdDpasK5MB32)
 #elif defined(K_EsimdDpasK5MB64)
 INST_KERNEL(EsimdDpasK5MB64)
+#elif defined(K_EsimdDpasK5MB32NT2)
+INST_KERNEL(EsimdDpasK5MB32NT2)
 #elif defined(K_EsimdDpasK6MB4)
 INST_KERNEL(EsimdDpasK6MB4)
 #elif defined(K_EsimdDpasK6MB8)
 INST_KERNEL(EsimdDpasK6MB8)
+#elif defined(K_EsimdDequantK3Vnni)
+INST_KERNEL(EsimdDequantK3Vnni)
+#elif defined(K_EsimdDequantK4Vnni)
+INST_KERNEL(EsimdDequantK4Vnni)
+#elif defined(K_EsimdDequantK5Vnni)
+INST_KERNEL(EsimdDequantK5Vnni)
+#elif defined(K_EsimdGemmVnni32x32)
+INST_KERNEL(EsimdGemmVnni32x32)
 #elif defined(K_EsimdMoeK3GuM1)
 INST_KERNEL(EsimdMoeK3GuM1)
 #elif defined(K_EsimdMoeK3DownM1)
@@ -1620,12 +1898,16 @@ INST_KERNEL(EsimdMoeK3DownGrp64)
 INST_KERNEL(EsimdF16Gemm2D32x32)
 #elif defined(K_EsimdF16Gemm2D64x16)
 INST_KERNEL(EsimdF16Gemm2D64x16)
+#elif defined(K_EsimdF16Gemm2D64x16OutF16)
+INST_KERNEL(EsimdF16Gemm2D64x16OutF16)
 #elif defined(K_EsimdF16GemvM1)
 INST_KERNEL(EsimdF16GemvM1)
 #elif defined(K_EsimdMlaHeadGemm32x32)
 INST_KERNEL(EsimdMlaHeadGemm32x32)
 #elif defined(K_EsimdKdaDeltaPrefill4)
 INST_KERNEL(EsimdKdaDeltaPrefill4)
+#elif defined(K_EsimdKdaDeltaPrefill8)
+INST_KERNEL(EsimdKdaDeltaPrefill8)
 #elif defined(K_EsimdDsaIdxScoreDpas16x16)
 INST_KERNEL(EsimdDsaIdxScoreDpas16x16)
 #elif defined(K_EsimdDsaIdxScoreDpas32x16)

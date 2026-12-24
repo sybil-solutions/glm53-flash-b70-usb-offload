@@ -442,7 +442,8 @@ struct Glm53Engine {
   static constexpr int PF_SMALL_T  = 1024; // permanent non-evicting small prefill workspace (59 MiB -> +6 hot B70 experts!)
   static constexpr int MLA_SLICE   = 128;  // micro-slice for DSA/MLA attention
   static constexpr int SEL_STRIDE  = 2064; // 2048 + 3 tail rounded to mult of 16!
-  static constexpr int N_STAGE_B70 = 10;   // B70 VRAM staging slots [0..9] for one-shot wave burst H2D (~496 MB/s!)
+  static constexpr int N_STAGE_B70  = 14;  // 2 x 7 ping-pong B70 staging slots [0..6] / [7..13] for BCS0 || CCS0!
+  static constexpr int N_STAGE_BANK = 7;   // slots per ping-pong bank when BCS0 async copy engine is active
   static constexpr int NVME_RING_SLOTS = 48; // 48 x 9.0 MiB = 432 MiB triple-buffered NVMe ring (3 x 16 -> ZERO wnvmej stall!)
   static constexpr int B70_GRP_BATCH   = 16; // groups per B70 MoE MB=64 wave (16 x 64 = 1024 rows)
 
@@ -572,25 +573,27 @@ struct Glm53Engine {
   B70Kernel *k_x4_pack = nullptr, *k_x4_unpack = nullptr, *k_x4_unpack_idx = nullptr;
   B70Kernel *k_mhc_pre_part = nullptr, *k_mhc_pre_fin = nullptr, *k_mhc_post_f32 = nullptr, *k_mhc_cont_f32 = nullptr;
   B70Kernel *k_mhc_bf2h = nullptr, *k_mhc_sink = nullptr, *k_mhc_coll = nullptr, *k_mhc_post_bf = nullptr, *k_mhc_cont_bf = nullptr;
-  B70Kernel *k_kda_conv_pf = nullptr, *k_kda_conv_m = nullptr, *k_kda_ngb = nullptr, *k_kda_dec = nullptr, *k_kda_onorm = nullptr;
+  B70Kernel *k_kda_conv_pf = nullptr, *k_kda_conv_m = nullptr, *k_kda_ngb = nullptr, *k_kda_cng_pf = nullptr, *k_kda_csave_pf = nullptr, *k_kda_dec = nullptr, *k_kda_onorm = nullptr;
   B70Kernel *k_rmsnorm = nullptr, *k_mla_kv = nullptr, *k_mla_kv_q8 = nullptr, *k_f32_red = nullptr;
   B70Kernel *k_idx_q = nullptr, *k_idx_kln = nullptr, *k_kp_comp = nullptr, *k_kp_tail = nullptr, *k_kp_upd = nullptr;
   B70Kernel *k_idx_top512 = nullptr, *k_mla_sm = nullptr;
   B70Kernel *k_swiglu_hadd = nullptr, *k_router = nullptr;
   B70Kernel *k_m1_had = nullptr, *k_m1_sw = nullptr, *k_m1_comb = nullptr;
   B70Kernel *k_grp_had = nullptr, *k_grp_sw = nullptr, *k_grp_dn = nullptr, *k_csr_acc = nullptr;
+  B70Kernel *k_vnni_had = nullptr, *k_vnni_acc = nullptr;
   B70Kernel *k_mtp_eh = nullptr, *k_add_rms = nullptr;
   B70Kernel *k_tk1 = nullptr, *k_tk2 = nullptr, *k_pack_a = nullptr;
   // ESIMD kernels
   B70Kernel *e_had = nullptr, *e_red = nullptr, *e_red16 = nullptr;
   B70Kernel *e_gemv[7] = {};
-  B70Kernel *e_dpas4[7] = {}, *e_dpas8[7] = {}, *e_dpas32[7] = {}, *e_dpas64[7] = {};
+  B70Kernel *e_dpas4[7] = {}, *e_dpas8[7] = {}, *e_dpas32[7] = {}, *e_dpas64[7] = {}, *e_dpas32nt2[7] = {};
+  B70Kernel *e_deq_vnni[7] = {}, *e_gemm_vnni = nullptr;
   B70Kernel *e_moe_gu1 = nullptr, *e_moe_dn1 = nullptr;
   B70Kernel *e_moe_gu4 = nullptr, *e_moe_dn4 = nullptr;
   B70Kernel *e_moe_gu16 = nullptr, *e_moe_dn16 = nullptr;
   B70Kernel *e_moe_gu64 = nullptr, *e_moe_dn64 = nullptr;
-  B70Kernel *e_f16_32 = nullptr, *e_f16_64 = nullptr, *e_f16_gemv1 = nullptr, *e_mla_hd = nullptr;
-  B70Kernel *e_kda_pf = nullptr, *e_idx_sc = nullptr, *e_idx_sc32 = nullptr;
+  B70Kernel *e_f16_32 = nullptr, *e_f16_64 = nullptr, *e_f16_64_out16 = nullptr, *e_f16_gemv1 = nullptr, *e_mla_hd = nullptr;
+  B70Kernel *e_kda_pf = nullptr, *e_kda_pf8 = nullptr, *e_idx_sc = nullptr, *e_idx_sc32 = nullptr;
   B70Kernel *e_mla_sc = nullptr, *e_mla_val = nullptr, *e_mla_sc_q8 = nullptr, *e_mla_val_q8 = nullptr;
 
   // Model weights & runtime VAs
@@ -709,19 +712,32 @@ struct Glm53Engine {
   int active_kv_stride = 131072; // max_ctx for C=1 Slot 0, max_ctx/4 for C>1!
 
   // Tuning knobs (env-configurable for rapid speed-climb sweeps!)
-  int pf_b70_pct     = 65;    // max % of cold NVMe experts routed to B70 USB4 staging (analytic heavy/light split!)
+  int pf_b70_pct     = 75;    // max % of cold NVMe experts routed to B70 USB4 staging (BCS0 async ping-pong!)
   int pf_b70_min_t   = 4096;  // min T to enable analytic 3-engine balanced B70 USB4 cold staging
-  int pf_amx_pct     = 28;    // % of remaining cold experts routed to 8-core split Apple M4 CPU BF16 SME (T >= 4096; calibrated from S9C!)
-  double pf_b70_ms_kt = 1.45; // analytic model: B70 XMX ms per 1K token-experts (32-wide K3 DPAS!)
-  double pf_m4_ms_kt  = 9.8;  // analytic model: M4 Metal+SME parallel ms per 1K token-experts (calibrated from S9B!)
-  int pf_overlap_d2h = 1;     // overlap pf_q4 D2H slices behind b70_attn chunks via b70_d2h_fast_and_submit_bb!
+  int pf_amx_pct     = 30;    // % of remaining cold experts routed to 6-worker split Apple M4 CPU BF16 SME (T >= 4096; S11D 707 tok/s winner!)
+  double pf_b70_ms_kt = 1.35; // analytic model: B70 XMX ms per 1K token-experts (Two-Stage K3 VNNI32x32!)
+  double pf_m4_ms_kt  = 10.6; // analytic model: M4 Metal+SME parallel ms per 1K token-experts (calibrated from S11C!)
+  int pf_ram_b70     = 1;     // Sprint 11D: jointly stage heaviest RAM SLRU experts onto B70 via BCS0 during wave0 NVMe!
+  int pf_overlap_d2h = 1;     // overlap pf_q4 D2H slices behind b70_attn chunks!
+  int pf_bcs_d2h     = 1;     // Sprint 11A: 1 = hardware-concurrent BCS0 D2H (eliminates 5-way chunk splitting & 19K CCS0 PIPE_CONTROLs!)
+  int pf_overlap_h2d = 1;     // Sprint 11C: 1 = cross-layer BCS0-overlapped h2dq4 inside Layer L+1's b70_attn (saves ~7s!)
+  int vnni_l2_mb     = 16;    // Sprint 11C: cap VNNI dequant N-slice to 16 MiB (<18 MiB B70 L2) when occupancy >= 2048 threads!
   int pf_use_x4      = 1;     // 0=never, 1=auto (T>=2048), 2=always xport4 over USB4
+  int use_kda_pf8    = 0;     // 0 = fast proven 2.04 ms EsimdKdaDeltaPrefill4 (2D-LSC + dot4); EsimdKda8 hung!
+  int use_dpas32nt2  = 0;     // 1 = EsimdDpasK{4,5}MB32NT2 (32x32 tile), 0 = MB64 (64x16 tile)
+  int use_vnni_gemm  = 1;     // Sprint 10D: 1 = Two-Stage EXL3 Dequant -> Pre-VNNI FP16 + Pure XMX 32x32 GEMM (M>=128)!
+  int use_moe_vnni   = 1;     // Sprint 11B: 1 = Two-Stage K3 Dequant ONCE + Pure XMX 32x32 GEMM for heavy B70 MoE experts!
+  int moe_vnni_min_r = 512;   // Min tokens R per B70 expert to switch from grouped MB64 to Two-Stage K3 VNNI (calibrated crossover ~564)!
+  // Pre-allocated O(1) CSR workspace for emit_b70_moe_grp_wave (ZERO heap allocs / ZERO unordered_map!)
+  std::vector<uint32_t> csr_stamp;
+  uint32_t csr_gen = 0;
+  std::vector<int> csr_tok2k, csr_head, csr_cnt, csr_next, csr_gt_tmp, csr_act_tok, csr_off, csr_gt;
   int mtp_mode       = 0;     // bit0=swap_eh, bit1=raw_pre_final_norm, bit2=raw_pre_shared_norm
   int mtp_debug      = 0;     // print draft vs verify tokens for debugging
   int dyn_promo      = 1;     // dynamic exclusive CLOCK promotion from RAM SLRU -> B70 (protects top-10% universal prior!)
-  int promo_min_hits = 2;     // min RAM SLRU hits before promoting into adaptive 90% B70 cache (proven optimal in S9B!)
+  int promo_min_hits = 2;     // min RAM SLRU hits before promoting (proven optimal 2.65 tok/s C=1 in S10D cold A/B!)
   int layer_prefetch = 1;     // Layer-Ahead Router Prefetch (L+1 router on L's x_norm -> async NVMe into nvme_ring!)
-  int pf_ahead_max   = 1;     // surgical top-1 L+1 miss prefetch (fits in ~3.5ms idle SSD window!)
+  int pf_ahead_max   = 1;     // surgical top-1 L+1 miss prefetch (proven +15.3% cold C=1 vs pf=2 on 2.23 GB/s SSD!)
   int pf_scale_m     = 0;     // keep surgical top-1 prefetch even at M>=3 (proven faster than pf=2 on 2.23 GB/s SSD!)
   float mtp_conf     = 0.45f; // confidence-gated adaptive MTP per-token prob threshold (0 = fixed K_dft)
   float mtp_cum_conf = 0.25f; // cumulative draft prob threshold
@@ -731,7 +747,7 @@ struct Glm53Engine {
   int pf_defer_restore   = 1; // 1 = return token 0 immediately after giant prefill, restore tail B70 in idle slices!
   int pf_warm_ram_max    = 0; // keep RAM SLRU protected from short-prompt prefill churn (UBC covers cold experts!)
   int pf_warm_per_layer  = 0;
-  int promo_chunk_hi_mb  = 4; // hidden USB4 dyn_promo chunk MiB for miss>=4 (2 MiB for miss>=2; 496 MB/s USB4!)
+  int promo_chunk_hi_mb  = 4; // hidden 4 MiB BCS0 dyn_promo chunk (~7 ms hidden behind NVMe misses; S10D cold A/B winner!)
 
   // Lazily pre-recorded static B70 batches for Slot-0 decode (M = 1..6, save_replay = 0/1, prev_has_cold = 0/1, pf_on = 0/1)
   B70Recorded rec_dense[7][2] = {};
@@ -952,7 +968,16 @@ struct Glm53Engine {
     if (const char *s = getenv("GLM53_B70_MS_KT"))    pf_b70_ms_kt   = std::max(0.2, atof(s));
     if (const char *s = getenv("GLM53_M4_MS_KT"))     pf_m4_ms_kt    = std::max(1.0, atof(s));
     if (const char *s = getenv("GLM53_PF_OVERLAP_D2H")) pf_overlap_d2h = atoi(s);
+    if (const char *s = getenv("GLM53_BCS_D2H"))      pf_bcs_d2h     = atoi(s);
+    if (const char *s = getenv("GLM53_PF_OV_H2D"))    pf_overlap_h2d = atoi(s);
+    if (const char *s = getenv("GLM53_PF_RAM_B70"))   pf_ram_b70     = atoi(s);
+    if (const char *s = getenv("GLM53_VNNI_L2_MB"))   vnni_l2_mb     = std::max(0, atoi(s));
     if (const char *s = getenv("GLM53_PF_X4"))        pf_use_x4      = atoi(s);
+    if (const char *s = getenv("GLM53_KDA_PF8"))      use_kda_pf8    = atoi(s);
+    if (const char *s = getenv("GLM53_DPAS32NT2"))    use_dpas32nt2  = atoi(s);
+    if (const char *s = getenv("GLM53_VNNI_GEMM"))    use_vnni_gemm  = atoi(s);
+    if (const char *s = getenv("GLM53_MOE_VNNI"))     use_moe_vnni   = atoi(s);
+    if (const char *s = getenv("GLM53_MOE_VNNI_MIN_R")) moe_vnni_min_r = std::max(32, atoi(s));
     if (const char *s = getenv("GLM53_MTP_MODE"))     mtp_mode       = atoi(s);
     if (const char *s = getenv("GLM53_MTP_DEBUG"))    mtp_debug      = atoi(s);
     if (const char *s = getenv("GLM53_DYN_PROMO"))      dyn_promo      = atoi(s);
@@ -1074,7 +1099,8 @@ struct Glm53Engine {
     k_mhc_coll = need_k("mhc_collapse_norm_bf16"); k_mhc_post_bf = need_k("mhc_post_apply_bf16");
     k_mhc_cont_bf = need_k("mhc_contract_norm_bf16");
     k_kda_conv_pf = need_k("kda_conv_silu_pf"); k_kda_conv_m = need_k("kda_conv_silu_multi");
-    k_kda_ngb = need_k("kda_norm_gate_beta"); k_kda_dec = need_k("kda_delta_decode_multi");
+    k_kda_ngb = need_k("kda_norm_gate_beta"); k_kda_cng_pf = need_k("kda_conv_norm_gate_pf");
+    k_kda_csave_pf = need_k("kda_conv_save_state_pf"); k_kda_dec = need_k("kda_delta_decode_multi");
     k_kda_onorm = need_k("kda_o_norm_sigmoid");
     k_rmsnorm = need_k("rmsnorm_f32_to_f16_batch"); k_mla_kv = need_k("mla_kv_norm_store");
     k_mla_kv_q8 = need_k("mla_kv_norm_store_q8"); k_f32_red = need_k("f32_reduce_splitk");
@@ -1086,6 +1112,7 @@ struct Glm53Engine {
     k_m1_had = need_k("moe_k3_had_gu_m1"); k_m1_sw = need_k("moe_k3_swiglu_hadd_m1"); k_m1_comb = need_k("moe_k3_combine_m1");
     k_grp_had = need_k("moe_k3_had_gu_grp"); k_grp_sw = need_k("moe_k3_swiglu_hadd_grp");
     k_grp_dn = need_k("moe_k3_down_fwht_grp"); k_csr_acc = need_k("moe_csr_accum");
+    k_vnni_had = need_k("moe_vnni_had_gather"); k_vnni_acc = need_k("moe_vnni_down_accum");
     k_mtp_eh = need_k("mtp_eh_norm_cat"); k_add_rms = need_k("add_rmsnorm_f32_to_f16");
     k_tk1 = need_k("topk32_stage1_batch"); k_tk2 = need_k("topk32_stage2_batch");
     k_pack_a = need_k("pack_batch_a_d2h");
@@ -1095,16 +1122,23 @@ struct Glm53Engine {
     e_gemv[5] = need_k("EsimdGemvK5"); e_gemv[6] = need_k("EsimdGemvK6");
     e_dpas4[3] = need_k("EsimdDpasK3MB4"); e_dpas8[3] = need_k("EsimdDpasK3MB8");
     e_dpas4[4] = need_k("EsimdDpasK4MB4"); e_dpas8[4] = need_k("EsimdDpasK4MB8"); e_dpas64[4] = need_k("EsimdDpasK4MB64");
+    e_dpas32nt2[4] = need_k("EsimdDpasK4MB32NT2");
     e_dpas4[5] = need_k("EsimdDpasK5MB4"); e_dpas8[5] = need_k("EsimdDpasK5MB8");
     e_dpas32[5] = need_k("EsimdDpasK5MB32"); e_dpas64[5] = need_k("EsimdDpasK5MB64");
+    e_dpas32nt2[5] = need_k("EsimdDpasK5MB32NT2");
     e_dpas4[6] = need_k("EsimdDpasK6MB4"); e_dpas8[6] = need_k("EsimdDpasK6MB8");
+    e_deq_vnni[3] = need_k("EsimdDequantK3Vnni");
+    e_deq_vnni[4] = need_k("EsimdDequantK4Vnni");
+    e_deq_vnni[5] = need_k("EsimdDequantK5Vnni");
+    e_gemm_vnni   = need_k("EsimdGemmVnni32x32");
     e_moe_gu1 = need_k("EsimdMoeK3GuM1"); e_moe_dn1 = need_k("EsimdMoeK3DownM1");
     e_moe_gu4 = need_k("EsimdMoeK3GuMB4"); e_moe_dn4 = need_k("EsimdMoeK3DownMB4");
     e_moe_gu16 = need_k("EsimdMoeK3GuGrp16"); e_moe_dn16 = need_k("EsimdMoeK3DownGrp16");
     e_moe_gu64 = need_k("EsimdMoeK3GuGrp64"); e_moe_dn64 = need_k("EsimdMoeK3DownGrp64");
     e_f16_32 = need_k("EsimdF16Gemm2D32x32"); e_f16_64 = need_k("EsimdF16Gemm2D64x16");
+    e_f16_64_out16 = need_k("EsimdF16Gemm2D64x16OutF16");
     e_f16_gemv1 = need_k("EsimdF16GemvM1"); e_mla_hd = need_k("EsimdMlaHeadGemm32x32");
-    e_kda_pf = need_k("EsimdKdaDeltaPrefill4");
+    e_kda_pf = need_k("EsimdKdaDeltaPrefill4"); e_kda_pf8 = need_k("EsimdKdaDeltaPrefill8");
     e_idx_sc = need_k("EsimdDsaIdxScoreDpas16x16"); e_idx_sc32 = need_k("EsimdDsaIdxScoreDpas32x16");
     e_mla_sc = need_k("EsimdMlaScoreDpas64x16"); e_mla_val = need_k("EsimdMlaValueDpas64x16");
     e_mla_sc_q8 = need_k("EsimdMlaScoreQ8Dpas64x16"); e_mla_val_q8 = need_k("EsimdMlaValueQ8Dpas16x64");
@@ -1389,7 +1423,7 @@ struct Glm53Engine {
     exp_b70_slot.assign(N_MAIN_EXP, -1);
     b70_slot_gid.assign(total_b70_slots, -1);
     b70_slot_ref.assign(total_b70_slots, 0);
-    b70_core_end   = N_STAGE_B70 + (n_b70_experts * 10) / 100; // protect top-10% universal prior (~265 experts)
+    b70_core_end   = N_STAGE_B70 + (n_b70_experts * 10) / 100; // protect top-10% universal prior (~265 experts; S10D cold A/B winner!)
     b70_clock_hand = b70_core_end;
     router_tot_counts.assign(N_MAIN_EXP, 0);
     {
@@ -1427,15 +1461,27 @@ struct Glm53Engine {
             prep_wave(i0 + W_B, nxt, reqs);
             nvme_pool.start_async(reqs);
           }
-          for (int j = 0; j < wn; ++j) {
-            int bsl = N_STAGE_B70 + i0 + j;
-            b70_h2d_fast_nowait(b70, b70_tr_pool + (uint64_t)bsl * TR_SLOT_BYTES,
-                                wave_buf[cur].data() + (size_t)j * TR_SLOT_BYTES, TR_SLOT_BYTES);
+          if (b70_has_bcs(b70)) {
+            int bsl0 = N_STAGE_B70 + i0;
+            b70_bcs_h2d_nowait(b70, b70_tr_pool + (uint64_t)bsl0 * TR_SLOT_BYTES,
+                               wave_buf[cur].data(), (size_t)wn * TR_SLOT_BYTES, 0, 1, nullptr);
+          } else {
+            for (int j = 0; j < wn; ++j) {
+              int bsl = N_STAGE_B70 + i0 + j;
+              b70_h2d_fast_nowait(b70, b70_tr_pool + (uint64_t)bsl * TR_SLOT_BYTES,
+                                  wave_buf[cur].data() + (size_t)j * TR_SLOT_BYTES, TR_SLOT_BYTES);
+            }
           }
           if (has_nxt) nvme_pool.wait_async();
         }
-        b70_h2d_fast(b70, b70_sc_pool + (uint64_t)N_STAGE_B70 * SC_BYTES_PER_EXP,
-                     b70_sc_host.data(), b70_sc_host.size() * 2);
+        if (b70_has_bcs(b70)) {
+          b70_bcs_h2d_nowait(b70, b70_sc_pool + (uint64_t)N_STAGE_B70 * SC_BYTES_PER_EXP,
+                             b70_sc_host.data(), b70_sc_host.size() * 2, 0, 1, nullptr);
+          b70_bcs_wait(b70, 15.0);
+        } else {
+          b70_h2d_fast(b70, b70_sc_pool + (uint64_t)N_STAGE_B70 * SC_BYTES_PER_EXP,
+                       b70_sc_host.data(), b70_sc_host.size() * 2);
+        }
       }
       fprintf(stderr, "glm53: uploaded %d hot experts (%.2f GiB) to B70 in %.1f s\n",
               n_b70_experts, n_b70_experts * (double)TR_SLOT_BYTES / (1024.0*1024.0*1024.0), (now_ms() - th0) / 1000.0);
@@ -1527,7 +1573,8 @@ struct Glm53Engine {
   // Core B70 Dispatch Building Blocks (used inside an open b70_batch_begin!)
   // =========================================================================
   void emit_exl3(uint64_t x_f16, const Exl3MatVA &W, uint64_t y_out, bool y_is_f16,
-                 int M, uint64_t part_va = 0, int force_P = 0)
+                 int M, uint64_t part_va = 0, int force_P = 0,
+                 uint64_t w_vnni_va = 0, uint64_t w_vnni_bytes = 0)
   {
     if (part_va == 0) part_va = d_part0;
     const int K = W.K_dim, N = W.N_dim, b = W.bits;
@@ -1543,6 +1590,39 @@ struct Glm53Engine {
       return;
     }
 
+    // Sprint 10D: Two-Stage Dequant -> Pre-VNNI FP16 + Pure XMX 32x32 GEMM (M>=128, N>=2048 -> 100% occupancy!)
+    if (use_vnni_gemm && M >= 128 && N >= 2048 && w_vnni_va != 0 && force_P == 0 &&
+        (b == 3 || b == 4 || b == 5) && e_deq_vnni[b] && e_gemm_vnni && ((N / 16) & 1) == 0) {
+      int max_nt = (int)((w_vnni_bytes / ((uint64_t)K * 2ULL)) / 16ULL) & ~1;
+      if (vnni_l2_mb > 0) {
+        int l2_nt = (int)((((uint64_t)vnni_l2_mb << 20) / ((uint64_t)K * 2ULL)) / 16ULL) & ~1;
+        // Only cap to L2 size when slice still hits 100% B70 occupancy (>=128 tiles = 64 N-strips x 32 M-blocks = 2048 thr)!
+        if (l2_nt >= 128 && l2_nt < max_nt) max_nt = l2_nt;
+      }
+      int tot_nt = N / 16;
+      if (max_nt >= 2) {
+        // Balance passes evenly (e.g. DSA o_proj 256 tiles -> 128+128 instead of 192+64 for 100% occupancy!)
+        int n_passes = (tot_nt + max_nt - 1) / max_nt;
+        int step_nt = (((tot_nt + n_passes - 1) / n_passes) + 1) & ~1;
+        if (step_nt > max_nt) step_nt = max_nt;
+        int Mp = ((M + 31) / 32) * 32;
+        uint64_t ah[6] = {x_f16, W.suh, d_xh_blk, (uint64_t)M, (uint64_t)K, (uint64_t)Mp};
+        b70_batch_dispatch(b70, e_had, (uint32_t)(Mp * (K / 128)), 1, 1, 1, 1, 1, ah, 6, 1);
+        int tk_blks = ((K / 16) + 3) / 4;
+        for (int n0 = 0; n0 < tot_nt; n0 += step_nt) {
+          int nt_sl = std::min(step_nt, tot_nt - n0);
+          uint64_t adq[6] = {W.trellis, w_vnni_va, (uint64_t)K, (uint64_t)N, (uint64_t)n0, (uint64_t)nt_sl};
+          b70_batch_dispatch(b70, e_deq_vnni[b], (uint32_t)(nt_sl * tk_blks), 1, 1, 1, 1, 1, adq, 6, 1);
+          uint64_t agm[9] = {d_xh_blk, w_vnni_va, part_va, (uint64_t)M, (uint64_t)K, (uint64_t)N,
+                             (uint64_t)Mp, (uint64_t)n0, (uint64_t)nt_sl};
+          b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((nt_sl / 2) * (Mp / 32)), 1, 1, 1, 1, 1, agm, 9, 1);
+        }
+        uint64_t ar[6] = {part_va, W.svh, y_out, (uint64_t)M, (uint64_t)N, 1ULL};
+        b70_batch_dispatch(b70, y_is_f16 ? e_red16 : e_red, (uint32_t)(M * (N / 128)), 1, 1, 1, 1, 1, ar, 6, 1);
+        return;
+      }
+    }
+
     // Choose best DPAS tile (MB, NT) for (M, b)
     int MB = 8, NT = 2;
     B70Kernel *dk = e_dpas8[b];
@@ -1552,6 +1632,7 @@ struct Glm53Engine {
       MB = 8; NT = 2; dk = e_dpas8[b];
     } else if (b == 4 || b == 5) {
       if (b == 5 && M <= 32) { MB = 32; NT = 1; dk = e_dpas32[5]; }
+      else if (use_dpas32nt2 && ((N / 16) & 1) == 0 && e_dpas32nt2[b]) { MB = 32; NT = 2; dk = e_dpas32nt2[b]; }
       else                   { MB = 64; NT = 1; dk = e_dpas64[b]; }
     } else {
       MB = 8; NT = 2; dk = e_dpas8[b];
@@ -1571,7 +1652,8 @@ struct Glm53Engine {
 
   // Fused Gate+Up -> Clamped SwiGLU(10.0) -> Down (works for BOTH Dense MLP FF=12288 and Shared Expert FF=2048!)
   void emit_exl3_swiglu_mlp(uint64_t x_f16, const Exl3MatVA &Wg, const Exl3MatVA &Wu, const Exl3MatVA &Wd,
-                            uint64_t y_out_f32, int M)
+                            uint64_t y_out_f32, int M,
+                            uint64_t w_vnni_va = 0, uint64_t w_vnni_bytes = 0)
   {
     const int K = Wg.K_dim, FF = Wg.N_dim, b = Wg.bits;
     if (M == 1) {
@@ -1599,9 +1681,48 @@ struct Glm53Engine {
       return;
     }
 
+    if (use_vnni_gemm && M >= 128 && w_vnni_va != 0 && (b == 3 || b == 4 || b == 5) && e_deq_vnni[b] && e_gemm_vnni) {
+      int max_nt_gu = (int)((w_vnni_bytes / ((uint64_t)K * 2ULL)) / 16ULL) & ~1;
+      int max_nt_dn = (int)((w_vnni_bytes / ((uint64_t)FF * 2ULL)) / 16ULL) & ~1;
+      if (max_nt_gu >= 2 && max_nt_dn >= 2) {
+        int Mp = ((M + 31) / 32) * 32;
+        auto run_vnni = [&](const Exl3MatVA &Wm, uint64_t out_part, int kdim, int ndim, int max_nt) {
+          int tot_nt = ndim / 16;
+          int tk_blks = ((kdim / 16) + 3) / 4;
+          for (int n0 = 0; n0 < tot_nt; n0 += max_nt) {
+            int nt_sl = std::min(max_nt, tot_nt - n0);
+            uint64_t adq[6] = {Wm.trellis, w_vnni_va, (uint64_t)kdim, (uint64_t)ndim, (uint64_t)n0, (uint64_t)nt_sl};
+            b70_batch_dispatch(b70, e_deq_vnni[b], (uint32_t)(nt_sl * tk_blks), 1, 1, 1, 1, 1, adq, 6, 1);
+            uint64_t agm[9] = {d_xh_blk, w_vnni_va, out_part, (uint64_t)M, (uint64_t)kdim, (uint64_t)ndim,
+                               (uint64_t)Mp, (uint64_t)n0, (uint64_t)nt_sl};
+            b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((nt_sl / 2) * (Mp / 32)), 1, 1, 1, 1, 1, agm, 9, 1);
+          }
+        };
+        uint64_t ahg[6] = {x_f16, Wg.suh, d_xh_blk, (uint64_t)M, (uint64_t)K, (uint64_t)Mp};
+        b70_batch_dispatch(b70, e_had, (uint32_t)(Mp * (K / 128)), 1, 1, 1, 1, 1, ahg, 6, 1);
+        run_vnni(Wg, d_part0, K, FF, max_nt_gu);
+
+        uint64_t ahu[6] = {x_f16, Wu.suh, d_xh_blk, (uint64_t)M, (uint64_t)K, (uint64_t)Mp};
+        b70_batch_dispatch(b70, e_had, (uint32_t)(Mp * (K / 128)), 1, 1, 1, 1, 1, ahu, 6, 1);
+        run_vnni(Wu, d_part1, K, FF, max_nt_gu);
+
+        uint64_t asw[11] = {d_part0, d_part1, Wg.svh, Wu.svh, Wd.suh, d_xh_blk,
+                            (uint64_t)M, (uint64_t)FF, 1ULL, (uint64_t)Mp, 1ULL};
+        b70_batch_dispatch(b70, k_swiglu_hadd, (uint32_t)(M * (FF / 128)), 1, 1, 16, 1, 1, asw, 11, 1);
+
+        run_vnni(Wd, d_part0, FF, K, max_nt_dn);
+        uint64_t ard[6] = {d_part0, Wd.svh, y_out_f32, (uint64_t)M, (uint64_t)K, 1ULL};
+        b70_batch_dispatch(b70, e_red, (uint32_t)(M * (K / 128)), 1, 1, 1, 1, 1, ard, 6, 1);
+        return;
+      }
+    }
+
     int MB = (M <= 4) ? 4 : ((M <= 8) ? 8 : ((b == 5 && M <= 32) ? 32 : 64));
     int NT = (MB <= 8) ? 2 : 1;
     B70Kernel *dk = (MB == 4) ? e_dpas4[b] : ((MB == 8) ? e_dpas8[b] : ((MB == 32) ? e_dpas32[b] : e_dpas64[b]));
+    if (MB == 64 && use_dpas32nt2 && (b == 4 || b == 5) && e_dpas32nt2[b]) {
+      MB = 32; NT = 2; dk = e_dpas32nt2[b];
+    }
     int Mp = ((M + MB - 1) / MB) * MB;
     int Pgu = (M <= 8) ? ((FF <= 2048) ? 4 : 2) : 1;
     int Pd  = (M <= 8) ? 4 : 1;
@@ -1717,7 +1838,7 @@ struct Glm53Engine {
                      int (*on_split)(void *) = nullptr, void *split_ud = nullptr)
   {
     const KdaWeightsVA &Kda = L.kda;
-    emit_exl3(x_norm_f16, Kda.qkv_proj, d_qkv_raw, false, M);
+    emit_exl3(x_norm_f16, Kda.qkv_proj, d_qkv_raw, false, M, 0, 0, d_qkv_conv, 96ULL << 20);
     if (on_split && on_split(split_ud) != 0) return;
     uint64_t fa_va = d_kda_ab;
     uint64_t ga_va = d_kda_ab + (uint64_t)C_CHUNK * 128ULL * 4ULL;
@@ -1752,11 +1873,15 @@ struct Glm53Engine {
       emit_f16_gemm(Kda.f_b, fa_va, d_kda_fg, M, 128, 8192, 1, 0, 1.0f, 1, 0);
       emit_f16_gemm(Kda.g_b, ga_va, d_kda_g,  M, 128, 8192, 1, 0, 1.0f, 1, 1);
     } else {
-      emit_f16_gemm(Kda.f_a,    x_norm_f16, fa_va,    M, H_DIM, 128,  0, 0, 1.0f, 1, 0);
-      emit_f16_gemm(Kda.g_a,    x_norm_f16, ga_va,    M, H_DIM, 128,  0, 0, 1.0f, 1, 0);
+      // Sprint 10C: Output f_a & g_a directly as FP16 (EsimdF16Gemm2D64x16OutF16) so f_b & g_b use fast 2D-LSC FP16!
+      uint64_t afa[6] = {Kda.f_a, x_norm_f16, fa_va, (uint64_t)M, (uint64_t)H_DIM, 128ULL};
+      uint64_t aga[6] = {Kda.g_a, x_norm_f16, ga_va, (uint64_t)M, (uint64_t)H_DIM, 128ULL};
+      uint32_t g_fg = (uint32_t)((128 / 16) * ((M + 63) / 64));
+      b70_batch_dispatch(b70, e_f16_64_out16, g_fg, 1, 1, 1, 1, 1, afa, 6, 0);
+      b70_batch_dispatch(b70, e_f16_64_out16, g_fg, 1, 1, 1, 1, 1, aga, 6, 0);
       emit_f16_gemm(Kda.b_proj, x_norm_f16, br_va,    M, H_DIM, 64,   0, 0, 1.0f, 1, 1);
-      emit_f16_gemm(Kda.f_b,    fa_va,      d_kda_fg, M, 128,   8192, 1, 0, 1.0f, 1, 0);
-      emit_f16_gemm(Kda.g_b,    ga_va,      d_kda_g,  M, 128,   8192, 1, 0, 1.0f, 1, 1);
+      emit_f16_gemm(Kda.f_b,    fa_va,      d_kda_fg, M, 128,   8192, 0, 0, 1.0f, 1, 0);
+      emit_f16_gemm(Kda.g_b,    ga_va,      d_kda_g,  M, 128,   8192, 0, 0, 1.0f, 1, 1);
     }
 
     if (save_replay && Kda.replay_qkv) {
@@ -1766,16 +1891,20 @@ struct Glm53Engine {
     }
 
     if (is_prefill) {
+      // Sprint 10C: Fused parallel conv1d + SiLU + Q/K L2-norm + SAFE_GATE decay + beta (ZERO intermediate round-trip!)
       uint64_t cs_va = Kda.conv_pool + (uint64_t)pf_slot * (24576ULL * 3ULL * 2ULL);
-      uint64_t ac[5] = {d_qkv_raw, Kda.conv1d, cs_va, d_qkv_conv, (uint64_t)M};
-      b70_batch_dispatch(b70, k_kda_conv_pf, 24576 / 16, 1, 1, 16, 1, 1, ac, 5, 1);
+      uint64_t acng[11] = {d_qkv_raw, Kda.conv1d, cs_va, d_kda_fg, br_va, Kda.A_log, Kda.dt_bias,
+                           d_qkv_conv, d_kda_fg, bt_va, (uint64_t)M};
+      uint32_t g_cng = (uint32_t)(((M + 7) / 8) * 64);
+      b70_batch_dispatch(b70, k_kda_cng_pf, g_cng, 1, 1, 16, 1, 1, acng, 11, 1);
+      uint64_t asv[3] = {d_qkv_raw, cs_va, (uint64_t)M};
+      b70_batch_dispatch(b70, k_kda_csave_pf, 24576 / 16, 1, 1, 16, 1, 1, asv, 3, 1);
     } else {
       uint64_t ac[6] = {d_qkv_raw, Kda.conv1d, Kda.conv_pool, slot_ids_va, d_qkv_conv, (uint64_t)M};
       b70_batch_dispatch(b70, k_kda_conv_m, 24576 / 16, 1, 1, 16, 1, 1, ac, 6, 1);
+      uint64_t an[8] = {d_qkv_conv, d_kda_fg, br_va, Kda.A_log, Kda.dt_bias, d_kda_fg, bt_va, (uint64_t)M};
+      b70_batch_dispatch(b70, k_kda_ngb, (uint32_t)(M * 64), 1, 1, 16, 1, 1, an, 8, 1);
     }
-
-    uint64_t an[8] = {d_qkv_conv, d_kda_fg, br_va, Kda.A_log, Kda.dt_bias, d_kda_fg, bt_va, (uint64_t)M};
-    b70_batch_dispatch(b70, k_kda_ngb, (uint32_t)(M * 64), 1, 1, 16, 1, 1, an, 8, 1);
     if (on_split && on_split(split_ud) != 0) return;
 
     if (save_replay && Kda.replay_decay) {
@@ -1787,10 +1916,11 @@ struct Glm53Engine {
       b70_batch_dispatch(b70, k_copy, (uint32_t)((nb + 15) / 16), 1, 1, 16, 1, 1, a2, 3, 0);
     }
 
-    if (is_prefill) {
+    if (is_prefill || pf_slot >= 0) {
       uint64_t s_va = Kda.S_pool + (uint64_t)pf_slot * (64ULL * 16384ULL * 4ULL);
       uint64_t ad[6] = {d_qkv_conv, d_kda_fg, bt_va, s_va, d_kda_out, (uint64_t)M};
-      b70_batch_dispatch(b70, e_kda_pf, 64 * 32, 1, 1, 1, 1, 1, ad, 6, 1);
+      if (is_prefill && use_kda_pf8) b70_batch_dispatch(b70, e_kda_pf8, 64 * 16, 1, 1, 1, 1, 1, ad, 6, 1);
+      else                           b70_batch_dispatch(b70, e_kda_pf,  64 * 32, 1, 1, 1, 1, 1, ad, 6, 1);
     } else {
       uint64_t ad[7] = {d_qkv_conv, d_kda_fg, bt_va, Kda.S_pool, slot_ids_va, d_kda_out, (uint64_t)M};
       b70_batch_dispatch(b70, k_kda_dec, 64 * 8, 1, 1, 16, 1, 1, ad, 7, 1);
@@ -1798,7 +1928,7 @@ struct Glm53Engine {
 
     uint64_t ao[5] = {d_kda_out, d_kda_g, Kda.o_norm, d_kda_of16, (uint64_t)M};
     b70_batch_dispatch(b70, k_kda_onorm, (uint32_t)(M * 64), 1, 1, 16, 1, 1, ao, 5, 1);
-    emit_exl3(d_kda_of16, Kda.o_proj, y_out_f32, false, M);
+    emit_exl3(d_kda_of16, Kda.o_proj, y_out_f32, false, M, 0, 0, d_qkv_raw, 96ULL << 20);
   }
 
   // DSA/MLA Attention Sublayer (works for Layers 3,7..43 AND MTP Layer 45; prefill + decode + multi-slot!)
@@ -1818,13 +1948,13 @@ struct Glm53Engine {
     uint64_t mla_scores  = d_part0;
     uint64_t mla_p_f16   = d_kda_fg;
 
-    // 1. Q_a -> RMSNorm -> Q_b -> Absorb Q_abs = Q_b @ W_uk_T
-    emit_exl3(x_norm_f16, D.q_a, d_dsa_qlora_f32, false, M);
+    // 1. Q_a -> RMSNorm -> Q_b -> Absorb Q_abs = Q_b @ W_uk_T (d_kda_fg 64 MiB is free before step 5!)
+    emit_exl3(x_norm_f16, D.q_a, d_dsa_qlora_f32, false, M, 0, 0, d_kda_fg, 64ULL << 20);
     {
       uint64_t an[6] = {d_dsa_qlora_f32, D.q_a_ln, d_dsa_qlora_f16, (uint64_t)M, 1536ULL, f32_u64(1e-5f)};
       b70_batch_dispatch(b70, k_rmsnorm, (uint32_t)M, 1, 1, 16, 1, 1, an, 6, 1);
     }
-    emit_exl3(d_dsa_qlora_f16, D.q_b, q_full_f16, true, M);
+    emit_exl3(d_dsa_qlora_f16, D.q_b, q_full_f16, true, M, 0, 0, d_kda_fg, 64ULL << 20);
     {
       uint64_t ah[6] = {D.W_uk_T, q_full_f16, q_abs_f16, (uint64_t)M, 256ULL, 512ULL};
       uint32_t gx = (uint32_t)(64 * (512 / 32) * ((M + 31) / 32));
@@ -1832,7 +1962,7 @@ struct Glm53Engine {
     }
 
     // 2. KV_a -> RMSNorm -> store Group-32 Q8_0 into kv_cache + kv_sc
-    emit_exl3(x_norm_f16, D.kv_a, d_dsa_kv_raw, false, M);
+    emit_exl3(x_norm_f16, D.kv_a, d_dsa_kv_raw, false, M, 0, 0, d_kda_fg, 64ULL << 20);
     if (is_prefill) {
       std::vector<int> s_zero((size_t)M, 0), p_seq((size_t)M);
       for (int m = 0; m < M; ++m) p_seq[(size_t)m] = pf_pos_start + m;
@@ -1883,7 +2013,7 @@ struct Glm53Engine {
 
     if (need_sparse) {
       // wq_b [1536 -> 4096] -> dsa_idx_q_fwht -> d_dsa_idx_q [M, 32, 128] FP16
-      emit_exl3(d_dsa_qlora_f16, D.wq_b, d_y_tmp, false, M);
+      emit_exl3(d_dsa_qlora_f16, D.wq_b, d_y_tmp, false, M, 0, 0, d_kda_fg, 64ULL << 20);
       uint64_t aiq[3] = {d_y_tmp, d_dsa_idx_q, (uint64_t)M};
       b70_batch_dispatch(b70, k_idx_q, (uint32_t)(M * 32), 1, 1, 16, 1, 1, aiq, 3, 1);
       // weights_proj [32, 4096] * (32^-0.5 * 128^-0.5 = 1/64 = 0.015625f)
@@ -1995,13 +2125,13 @@ struct Glm53Engine {
       }
     }
 
-    // 6. Unabsorb O_heads = O_lat @ W_uv^T -> O_proj
+    // 6. Unabsorb O_heads = O_lat @ W_uv^T -> O_proj (d_qkv_raw 96 MiB is free after step 5!)
     {
       uint64_t ao[6] = {D.W_uv, o_lat_f16, o_heads_f16, (uint64_t)M, 512ULL, 256ULL};
       uint32_t gx = (uint32_t)(64 * (256 / 32) * ((M + 31) / 32));
       b70_batch_dispatch(b70, e_mla_hd, gx, 1, 1, 1, 1, 1, ao, 6, 1);
     }
-    emit_exl3(o_heads_f16, D.o_proj, y_out_f32, false, M);
+    emit_exl3(o_heads_f16, D.o_proj, y_out_f32, false, M, 0, 0, d_qkv_raw, 96ULL << 20);
   }
 
   // Emit B70 grouped MoE K=3 wave (MB in {4, 16, 64}) and CSR-accumulate (+=) into y_out_acc!
@@ -2013,32 +2143,54 @@ struct Glm53Engine {
     if (n_grps <= 0) return;
     int Pgu = (MB == 4) ? 4 : 1;
     int Pd  = (MB == 4) ? 4 : 1;
-    // Build CSR map over active tokens in this wave
-    std::unordered_map<int, int> tok2k;
-    std::vector<int> act_tok;
-    std::vector<std::vector<int>> buckets;
+    // Sprint 10C: O(1) flat pre-allocated CSR map over active tokens (ZERO heap allocs / ZERO unordered_map!)
+    if ((int)csr_stamp.size() < max_ctx) {
+      csr_stamp.assign((size_t)max_ctx, 0u);
+      csr_tok2k.assign((size_t)max_ctx, 0);
+      csr_gen = 0;
+    }
+    if (++csr_gen == 0u) {
+      std::fill(csr_stamp.begin(), csr_stamp.end(), 0u);
+      csr_gen = 1u;
+    }
+    csr_act_tok.clear(); csr_head.clear(); csr_cnt.clear(); csr_next.clear(); csr_gt_tmp.clear();
     for (int g = 0; g < n_grps; ++g) {
       for (int t = 0; t < grp_cnt[g]; ++t) {
         int r = grp_rows[g * MB + t];
-        auto it = tok2k.find(r);
         int k;
-        if (it == tok2k.end()) {
-          k = (int)act_tok.size();
-          tok2k[r] = k;
-          act_tok.push_back(r);
-          buckets.emplace_back();
-        } else k = it->second;
-        buckets[(size_t)k].push_back(g * MB + t);
+        if (csr_stamp[(size_t)r] != csr_gen) {
+          csr_stamp[(size_t)r] = csr_gen;
+          k = (int)csr_act_tok.size();
+          csr_tok2k[(size_t)r] = k;
+          csr_act_tok.push_back(r);
+          csr_head.push_back(-1);
+          csr_cnt.push_back(0);
+        } else {
+          k = csr_tok2k[(size_t)r];
+        }
+        int idx = (int)csr_gt_tmp.size();
+        csr_gt_tmp.push_back(g * MB + t);
+        csr_next.push_back(csr_head[(size_t)k]);
+        csr_head[(size_t)k] = idx;
+        csr_cnt[(size_t)k]++;
       }
     }
-    int n_act = (int)act_tok.size();
-    std::vector<int> csr_off((size_t)n_act + 1, 0);
-    std::vector<int> csr_gt;
+    int n_act = (int)csr_act_tok.size();
+    csr_off.resize((size_t)n_act + 1);
+    int tot_gt = 0;
     for (int k = 0; k < n_act; ++k) {
-      csr_off[(size_t)k] = (int)csr_gt.size();
-      for (int gt : buckets[(size_t)k]) csr_gt.push_back(gt);
+      csr_off[(size_t)k] = tot_gt;
+      tot_gt += csr_cnt[(size_t)k];
     }
-    csr_off[(size_t)n_act] = (int)csr_gt.size();
+    csr_off[(size_t)n_act] = tot_gt;
+    csr_gt.resize((size_t)std::max(1, tot_gt));
+    for (int k = 0; k < n_act; ++k) {
+      int pos = csr_off[(size_t)k + 1];
+      for (int p = csr_head[(size_t)k]; p >= 0; p = csr_next[(size_t)p]) {
+        csr_gt[(size_t)(--pos)] = csr_gt_tmp[(size_t)p];
+      }
+    }
+    const auto &act_tok = csr_act_tok;
 
     // Pack metadata (use reserve_ind when <= 48 KiB, else d_moe_meta!)
     size_t sz_sl = (size_t)n_grps * 4;
@@ -2089,6 +2241,97 @@ struct Glm53Engine {
 
     uint64_t acsr[6] = {d_moe_y_grp, va_at, va_co, va_cg, y_out_acc, (uint64_t)n_act};
     b70_batch_dispatch(b70, k_csr_acc, (uint32_t)(n_act * 256), 1, 1, 16, 1, 1, acsr, 6, 1);
+  }
+
+  // Sprint 11B: Heavy B70 MoE Expert Two-Stage K=3 VNNI (Dequant ONCE -> Pure XMX 32x32 GEMM -> Direct Scatter-Add!)
+  // Eliminates 40x..235x redundant K=3 trellis unpacks on heavy prefill experts AND skips y_grp + CSR entirely!
+  int emit_b70_moe_heavy_vnni(
+      uint64_t x_in_f16, uint64_t y_out_acc, uint64_t sc_pool, uint64_t tr_pool,
+      int bsl, const std::vector<std::pair<uint32_t, float>> &prs,
+      bool async_mode, uint32_t &wait_bcs_seq, bool &batch_open, int &in_chunks)
+  {
+    const int R = (int)prs.size();
+    if (R <= 0) return 0;
+    constexpr int B_MAX = 2048;
+    const uint64_t W_g_va = d_qkv_raw;
+    const uint64_t W_u_va = d_qkv_raw + (16ULL << 20);
+    const uint64_t W_d_va = d_qkv_raw + (32ULL << 20);
+    const uint64_t xh_g_va = d_xh_blk;
+    const uint64_t xh_u_va = d_kda_fg;
+    const uint64_t xh_d_va = d_kda_fg + (16ULL << 20);
+    const uint64_t tr_base = tr_pool + (uint64_t)bsl * TR_SLOT_BYTES;
+    const uint64_t sc_base = sc_pool + (uint64_t)bsl * SC_BYTES_PER_EXP;
+    const uint64_t tr_d = tr_base + 0ULL;
+    const uint64_t tr_g = tr_base + 3145728ULL;
+    const uint64_t tr_u = tr_base + 6291456ULL;
+    const uint64_t gsvh = sc_base + 10240ULL * 2ULL;
+    const uint64_t usvh = sc_base + 16384ULL * 2ULL;
+    const uint64_t dsuh = sc_base + 0ULL;
+
+    auto ensure_open = [&]() {
+      if (!batch_open) {
+        b70_batch_begin(b70);
+        if (wait_bcs_seq != 0u) { b70_batch_wait_bcs(b70, wait_bcs_seq); wait_bcs_seq = 0u; }
+        batch_open = true;
+      }
+    };
+    auto flush_now = [&]() -> int {
+      if (!batch_open) return 0;
+      batch_open = false;
+      in_chunks = 0;
+      if (async_mode) return (b70_batch_submit_async(b70) == 0) ? 0 : -1;
+      return (b70_batch_submit(b70, 60.0) >= 0) ? 0 : -1;
+    };
+
+    // 1. Dequant gate, up, down ONCE into L2-hot VNNI FP16!
+    ensure_open();
+    {
+      uint64_t adg[6] = {tr_g, W_g_va, (uint64_t)H_DIM, (uint64_t)FF_MOE, 0ULL, (uint64_t)(FF_MOE / 16)};
+      b70_batch_dispatch(b70, e_deq_vnni[3], (uint32_t)((FF_MOE / 16) * (H_DIM / 64)), 1, 1, 1, 1, 1, adg, 6, 0);
+      uint64_t adu[6] = {tr_u, W_u_va, (uint64_t)H_DIM, (uint64_t)FF_MOE, 0ULL, (uint64_t)(FF_MOE / 16)};
+      b70_batch_dispatch(b70, e_deq_vnni[3], (uint32_t)((FF_MOE / 16) * (H_DIM / 64)), 1, 1, 1, 1, 1, adu, 6, 0);
+      uint64_t add[6] = {tr_d, W_d_va, (uint64_t)FF_MOE, (uint64_t)H_DIM, 0ULL, (uint64_t)(H_DIM / 16)};
+      b70_batch_dispatch(b70, e_deq_vnni[3], (uint32_t)((H_DIM / 16) * (FF_MOE / 64)), 1, 1, 1, 1, 1, add, 6, 1);
+    }
+
+    // 2. Process all R tokens in B_MAX=2048 chunks reusing the 3 dequanted matrices!
+    int rows_buf[B_MAX];
+    float ws_buf[B_MAX];
+    for (int off = 0; off < R; off += B_MAX) {
+      int B = std::min(B_MAX, R - off);
+      int Mp = ((B + 31) / 32) * 32;
+      for (int i = 0; i < B; ++i) {
+        rows_buf[i] = (int)prs[(size_t)(off + i)].first;
+        ws_buf[i]   = prs[(size_t)(off + i)].second;
+      }
+      ensure_open();
+      uint64_t va_rw = b70_batch_reserve_ind(b70, rows_buf, (size_t)B * 4ULL);
+      uint64_t va_ws = b70_batch_reserve_ind(b70, ws_buf,   (size_t)B * 4ULL);
+      // Gather + Dual Hadamard (Gate & Up)
+      uint64_t ah[8] = {x_in_f16, sc_pool, va_rw, xh_g_va, xh_u_va, (uint64_t)bsl, (uint64_t)B, (uint64_t)Mp};
+      b70_batch_dispatch(b70, k_vnni_had, (uint32_t)(Mp * 32), 1, 1, 16, 1, 1, ah, 8, 1);
+      // Pure XMX 32x32 Gate & Up GEMM (dispatched back-to-back, zero dep between gate & up!)
+      uint64_t agg[9] = {xh_g_va, W_g_va, d_part0, (uint64_t)B, (uint64_t)H_DIM, (uint64_t)FF_MOE,
+                         (uint64_t)Mp, 0ULL, (uint64_t)(FF_MOE / 16)};
+      b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((FF_MOE / 32) * (Mp / 32)), 1, 1, 1, 1, 1, agg, 9, 0);
+      uint64_t agu[9] = {xh_u_va, W_u_va, d_part1, (uint64_t)B, (uint64_t)H_DIM, (uint64_t)FF_MOE,
+                         (uint64_t)Mp, 0ULL, (uint64_t)(FF_MOE / 16)};
+      b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((FF_MOE / 32) * (Mp / 32)), 1, 1, 1, 1, 1, agu, 9, 1);
+      // Clamped SwiGLU(10.0) + Down Hadamard -> xh_d_va[128, Mp, 16] (grid uses Mp so tail rows zero-padded!)
+      uint64_t asw[11] = {d_part0, d_part1, gsvh, usvh, dsuh, xh_d_va,
+                          (uint64_t)B, (uint64_t)FF_MOE, 1ULL, (uint64_t)Mp, 1ULL};
+      b70_batch_dispatch(b70, k_swiglu_hadd, (uint32_t)(Mp * (FF_MOE / 128)), 1, 1, 16, 1, 1, asw, 11, 1);
+      // Pure XMX 32x32 Down GEMM -> d_part0[B, 4096]
+      uint64_t agd[9] = {xh_d_va, W_d_va, d_part0, (uint64_t)B, (uint64_t)FF_MOE, (uint64_t)H_DIM,
+                         (uint64_t)Mp, 0ULL, (uint64_t)(H_DIM / 16)};
+      b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((H_DIM / 32) * (Mp / 32)), 1, 1, 1, 1, 1, agd, 9, 1);
+      // FWHT128 + dsvh + Direct Weighted Scatter-Add (+= y_out_acc[rows[m]])!
+      uint64_t aac[7] = {d_part0, sc_pool, va_rw, va_ws, y_out_acc, (uint64_t)bsl, (uint64_t)B};
+      b70_batch_dispatch(b70, k_vnni_acc, (uint32_t)(B * 32), 1, 1, 16, 1, 1, aac, 7, 1);
+
+      if (++in_chunks >= 8) { if (flush_now() != 0) return -1; }
+    }
+    return 0;
   }
 
   // Elastic B70 Prefill Workspace Manager:
@@ -2217,21 +2460,47 @@ struct Glm53Engine {
           prep_restore_wave(i0 + HALF, nxt, reqs);
           if (!reqs.empty()) { nvme_pool.start_async(reqs); nxt_io = true; }
         }
-        for (size_t j = 0; j < wn; ++j) {
-          int bsl = batch[i0 + j].first;
-          b70_h2d_fast_nowait(b70, b70_tr_pool + (uint64_t)bsl * TR_SLOT_BYTES,
-                              nvme_ring + (size_t)(cur * HALF + (int)j) * TR_SLOT_BYTES, TR_SLOT_BYTES);
+        if (b70_has_bcs(b70)) {
+          size_t j = 0;
+          while (j < wn) {
+            size_t j1 = j + 1;
+            while (j1 < wn && batch[i0 + j1].first == batch[i0 + j1 - 1].first + 1) ++j1;
+            int bsl0 = batch[i0 + j].first;
+            b70_bcs_h2d_nowait(b70, b70_tr_pool + (uint64_t)bsl0 * TR_SLOT_BYTES,
+                               nvme_ring + (size_t)(cur * HALF + (int)j) * TR_SLOT_BYTES,
+                               (j1 - j) * TR_SLOT_BYTES, 0, 1, nullptr);
+            j = j1;
+          }
+        } else {
+          for (size_t j = 0; j < wn; ++j) {
+            int bsl = batch[i0 + j].first;
+            b70_h2d_fast_nowait(b70, b70_tr_pool + (uint64_t)bsl * TR_SLOT_BYTES,
+                                nvme_ring + (size_t)(cur * HALF + (int)j) * TR_SLOT_BYTES, TR_SLOT_BYTES);
+          }
         }
         if (nxt_io) nvme_pool.wait_async();
       }
-      for (size_t j = 0; j < batch.size(); ++j) {
-        int bsl = batch[j].first;
-        if (j + 1 == batch.size()) {
-          b70_h2d_fast(b70, b70_sc_pool + (uint64_t)bsl * SC_BYTES_PER_EXP,
-                       sc_buf.data() + j * 18432ULL, SC_BYTES_PER_EXP);
-        } else {
-          b70_h2d_fast_nowait(b70, b70_sc_pool + (uint64_t)bsl * SC_BYTES_PER_EXP,
-                              sc_buf.data() + j * 18432ULL, SC_BYTES_PER_EXP);
+      if (b70_has_bcs(b70)) {
+        size_t j = 0;
+        while (j < batch.size()) {
+          size_t j1 = j + 1;
+          while (j1 < batch.size() && batch[j1].first == batch[j1 - 1].first + 1) ++j1;
+          int bsl0 = batch[j].first;
+          b70_bcs_h2d_nowait(b70, b70_sc_pool + (uint64_t)bsl0 * SC_BYTES_PER_EXP,
+                             sc_buf.data() + j * 18432ULL, (j1 - j) * SC_BYTES_PER_EXP, 0, 0, nullptr);
+          j = j1;
+        }
+        b70_bcs_wait(b70, 15.0);
+      } else {
+        for (size_t j = 0; j < batch.size(); ++j) {
+          int bsl = batch[j].first;
+          if (j + 1 == batch.size()) {
+            b70_h2d_fast(b70, b70_sc_pool + (uint64_t)bsl * SC_BYTES_PER_EXP,
+                         sc_buf.data() + j * 18432ULL, SC_BYTES_PER_EXP);
+          } else {
+            b70_h2d_fast_nowait(b70, b70_sc_pool + (uint64_t)bsl * SC_BYTES_PER_EXP,
+                                sc_buf.data() + j * 18432ULL, SC_BYTES_PER_EXP);
+          }
         }
       }
       if (pending_b70_restore_pos >= pending_b70_restore.size()) {
@@ -2363,7 +2632,7 @@ struct Glm53Engine {
                             d_mhc_post, d_mhc_comb, d_x_norm, (uint64_t)M};
           b70_batch_dispatch(b70, k_mhc_pre_fin, (uint32_t)M, 1, 1, 16, 1, 1, a2, 9, 1);
         }
-        emit_kda_attn(L, d_x_norm, d_y_tmp, M, false, 0, sl_va, save_replay);
+        emit_kda_attn(L, d_x_norm, d_y_tmp, M, false, (M == 1) ? slot_ids[0] : -1, sl_va, save_replay);
         {
           uint64_t ap[7] = {d_streams_f32, d_y_tmp, d_y_tmp, d_mhc_post, d_mhc_comb, (uint64_t)M, 0ULL};
           b70_batch_dispatch(b70, k_mhc_post_f32, (uint32_t)(M * 64), 1, 1, 16, 1, 1, ap, 7, 1);
@@ -2471,7 +2740,7 @@ struct Glm53Engine {
           b70_batch_dispatch(b70, k_mhc_pre_fin, (uint32_t)M, 1, 1, 16, 1, 1, a2, 9, 1);
         }
         if (!L.is_dsa) {
-          emit_kda_attn(L, d_x_norm, d_y_tmp, M, false, 0, sl_va, save_replay);
+          emit_kda_attn(L, d_x_norm, d_y_tmp, M, false, (M == 1) ? slot_ids[0] : -1, sl_va, save_replay);
         } else {
           emit_dsa_attn(L.dsa, d_x_norm, d_y_tmp, M, false, 0, 0, 0,
                         slot_ids, pos_ids, kv_bases, sl_va, ps_va);
@@ -2677,10 +2946,12 @@ struct Glm53Engine {
       }
       pf_gids.clear();
 
-      // OVERLAP 4: Hidden Dynamic Exclusive B70 CLOCK Promotion!
-      // Stream 1..2 MiB chunk of a hot RAM expert to B70 over idle USB4 ONLY while NVMe SSD is busy (>=2 misses)!
+      // OVERLAP 4: Hardware-Concurrent Dynamic Exclusive B70 CLOCK Promotion!
+      // With BCS0 (~600 MB/s, concurrent with CCS0 compute + Metal + NVMe!), stream 2..9 MiB of a hot RAM expert
+      // over idle USB4 while NVMe SSD is busy (even >=1 miss = 4.3 ms window -> 2 MiB; >=2 -> 4.5 MiB; >=4 -> full 9 MiB)!
       int evict_ram_gid_after_metal = -1;
-      if (dyn_promo && n_b70_experts > 0 && miss_loads.size() >= 2) {
+      const size_t min_promo_misses = 2ULL;
+      if (dyn_promo && n_b70_experts > 0 && miss_loads.size() >= min_promo_misses) {
         if (promo.gid < 0) {
           // Pick hottest RAM-hit expert from this layer (threshold >= 1 if empty elastic B70 slot, else >= promo_min_hits!)
           int empty_bsl = -1;
@@ -2698,8 +2969,8 @@ struct Glm53Engine {
           if (best_gid >= 0) {
             int target_bsl = empty_bsl;
             if (target_bsl < 0 && b70_active_end > b70_core_end) {
-              // Run 2-bit CLOCK hand ONLY across bottom-25% elastic tail [b70_core_end .. b70_active_end - 1]!
-              // Protects the top-75% static-prior core from ever being evicted by single-prompt bursts!
+              // Run 2-bit CLOCK hand ONLY across adaptive elastic tail [b70_core_end .. b70_active_end - 1]!
+              // Protects the top-10% universal prior core from ever being evicted by single-prompt bursts!
               int span = b70_active_end - b70_core_end;
               if (b70_clock_hand < b70_core_end || b70_clock_hand >= b70_active_end) b70_clock_hand = b70_core_end;
               for (int step = 0; step < span * 4 && target_bsl < 0; ++step) {
@@ -2719,21 +2990,34 @@ struct Glm53Engine {
                 b70_slot_gid[(size_t)target_bsl] = -1;
               }
               b70_slot_ref[(size_t)target_bsl] = 0;
-              b70_h2d_fast_nowait(b70, b70_sc_pool + (uint64_t)target_bsl * SC_BYTES_PER_EXP,
-                                  host_scales + (size_t)best_gid * 18432ULL, SC_BYTES_PER_EXP);
+              if (b70_has_bcs(b70)) {
+                b70_bcs_h2d_nowait(b70, b70_sc_pool + (uint64_t)target_bsl * SC_BYTES_PER_EXP,
+                                   host_scales + (size_t)best_gid * 18432ULL, SC_BYTES_PER_EXP, 0u, 0, nullptr);
+              } else {
+                b70_h2d_fast_nowait(b70, b70_sc_pool + (uint64_t)target_bsl * SC_BYTES_PER_EXP,
+                                    host_scales + (size_t)best_gid * 18432ULL, SC_BYTES_PER_EXP);
+              }
               promo = {best_gid, best_rsl, target_bsl, 0};
             }
           }
         }
         if (promo.gid >= 0) {
           size_t lo_mb = (size_t)std::max(1, promo_chunk_hi_mb / 2);
-          size_t budget = (miss_loads.size() >= 4 ? (size_t)promo_chunk_hi_mb : lo_mb) << 20; // 2..4 MiB (~4..8 ms at 496 MB/s, hidden behind NVMe!)
+          size_t budget = (miss_loads.size() >= 4 ? (size_t)promo_chunk_hi_mb : lo_mb) << 20;
           size_t chunk = std::min(TR_SLOT_BYTES - promo.bytes_sent, budget);
-          // Sync b70_h2d_fast drains SRAM_VA_0/1 cleanly while NVMe SSD is already busy -> keeps SRAM_VA_1 race-free!
-          b70_h2d_fast(b70,
-                       b70_tr_pool + (uint64_t)promo.b70_slot * TR_SLOT_BYTES + promo.bytes_sent,
-                       lru.arena   + (size_t)promo.ram_slot   * TR_SLOT_BYTES + promo.bytes_sent,
-                       chunk);
+          if (b70_has_bcs(b70)) {
+            b70_bcs_h2d_nowait(b70,
+                               b70_tr_pool + (uint64_t)promo.b70_slot * TR_SLOT_BYTES + promo.bytes_sent,
+                               lru.arena   + (size_t)promo.ram_slot   * TR_SLOT_BYTES + promo.bytes_sent,
+                               chunk, 0u, 1, nullptr);
+            b70_bcs_wait(b70, 15.0);
+          } else {
+            // Sync b70_h2d_fast drains SRAM_VA_0/1 cleanly while NVMe SSD is already busy -> keeps SRAM_VA_1 race-free!
+            b70_h2d_fast(b70,
+                         b70_tr_pool + (uint64_t)promo.b70_slot * TR_SLOT_BYTES + promo.bytes_sent,
+                         lru.arena   + (size_t)promo.ram_slot   * TR_SLOT_BYTES + promo.bytes_sent,
+                         chunk);
+          }
           promo.bytes_sent += chunk;
           if (promo.bytes_sent >= TR_SLOT_BYTES) {
             exp_b70_slot[(size_t)promo.gid]      = promo.b70_slot;
@@ -2947,6 +3231,8 @@ struct Glm53Engine {
                           bool compute_last_logits, Top32Pkt *last_top32, bool keep_final_streams = false)
   {
     if (n_toks <= 0) return 0;
+    // Sprint 11C: Keep main USB4/BCS0 prefill thread at USER_INTERACTIVE (above M4 SME workers -> ZERO wb70 preemption!)
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     double t_pf0 = now_ms();
     // Prefill owns nvme_ring for double-buffered waves -> invalidate decode circular prefetch tags!
     for (int i = 0; i < NVME_RING_SLOTS; ++i) pf_ring_gid[i] = -1;
@@ -2989,6 +3275,18 @@ struct Glm53Engine {
       double pp_wnvmej = 0, pp_wn_m = 0, pp_wn_a = 0, pp_wn_io = 0, pp_endw = 0, pp_h2dq4 = 0, pp_post = 0;
       uint64_t pp_touch_sum = 0, pp_touch_den = 0;
 
+      // Sprint 11C: Cross-layer BCS0-overlapped h2dq4 state (overlaps Layer l's cold q4 H2D inside Layer l+1's b70_attn!)
+      constexpr int H2D_GRP = 8192;
+      struct PendingPostH2D {
+        bool active = false;
+        int  nt = 0;
+        int  n_groups = 0;
+        std::vector<int> grp_off;
+        uint8_t *q4_src = nullptr;
+        uint64_t idx_va = 0;
+        uint32_t grp_bcs_seq = 0u;
+      } pend_h2d;
+
       // 2. Layer-Major Loop (l = 0..44)
       for (int l = 0; l < N_LAYERS; ++l) {
         const LayerVA &L = layers[l];
@@ -3000,6 +3298,9 @@ struct Glm53Engine {
         struct D2HSlice { uint64_t src_va; uint8_t *dst; size_t len; };
         std::deque<D2HSlice> d2h_q;
         const bool do_ov_d2h = (L.is_moe && use_x4 && pf_overlap_d2h && T > C_CHUNK);
+        const bool do_bcs_d2h = (do_ov_d2h && pf_bcs_d2h && b70_has_bcs(b70) != 0);
+        uint32_t bcs_prev_seq = 0u;
+        size_t bcs_prev_off = 0, bcs_prev_len = 0;
         int unpacked_rows = 0;
         if (do_ov_d2h) {
           // Sprint 9C: Overlap Metal y_out zero (1.53 GB) + AMX y_out_bf16 zero (765 MB) + streaming pf_q4 unpack
@@ -3043,7 +3344,30 @@ struct Glm53Engine {
 
         for (int c0 = 0; c0 < T; c0 += C_CHUNK) {
           int C = std::min(C_CHUNK, T - c0);
-          const bool split5 = (do_ov_d2h && !d2h_q.empty());
+          // Sprint 11C: Apply deferred Layer (l-1) cold q4 unpack + mHC FFN post-apply for [c0..c0+H2D_GRP)!
+          if (pend_h2d.active && (c0 % H2D_GRP) == 0) {
+            int g = c0 / H2D_GRP;
+            int off_g = pend_h2d.grp_off[(size_t)g];
+            int len_g = pend_h2d.grp_off[(size_t)(g + 1)] - off_g;
+            int c_span = std::min(H2D_GRP, T - c0);
+            b70_batch_begin(b70);
+            if (pend_h2d.grp_bcs_seq != 0u) {
+              b70_batch_wait_bcs(b70, pend_h2d.grp_bcs_seq);
+              pend_h2d.grp_bcs_seq = 0u;
+            }
+            if (len_g > 0) {
+              uint64_t au[4] = {pf_q4 + (uint64_t)c0 * XPORT4_BYTES,
+                                pend_h2d.idx_va + (uint64_t)off_g * 4ULL, pf_y_acc, (uint64_t)len_g};
+              b70_batch_dispatch(b70, k_x4_unpack_idx, (uint32_t)(len_g * 128), 1, 1, 16, 1, 1, au, 4, 1);
+            }
+            uint64_t ap[8] = {pf_streams_bf16, pf_y_acc + (uint64_t)c0 * H_DIM * 4ULL, d_y_tmp,
+                              pf_mhc_post + (uint64_t)c0 * 4ULL * 4ULL,
+                              pf_mhc_comb + (uint64_t)c0 * 16ULL * 4ULL,
+                              (uint64_t)c0, (uint64_t)c_span, 0ULL};
+            b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(c_span * 64), 1, 1, 16, 1, 1, ap, 8, 1);
+            if (b70_batch_submit_async(b70) != 0) { release_pf_workspace(); return -1; }
+          }
+          const bool split5 = (do_ov_d2h && !do_bcs_d2h && !d2h_q.empty());
           int (*cb_fn)(void *) = split5 ? +do_split_cb : nullptr;
           b70_batch_begin(b70);
           // Fat Batch 1: mHC attn pre + (KDA qkv_proj 7.55ms OR DSA q_a..wq_b 7.6ms!)
@@ -3073,7 +3397,7 @@ struct Glm53Engine {
           {
             uint64_t ap[8] = {pf_streams_bf16, d_y_tmp, d_y_tmp, d_mhc_post, d_mhc_comb,
                               (uint64_t)c0, (uint64_t)C, 0ULL};
-            b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 256), 1, 1, 16, 1, 1, ap, 8, 1);
+            b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 64), 1, 1, 16, 1, 1, ap, 8, 1);
           }
           {
             uint64_t a1[5] = {pf_streams_bf16, d_mhc_xf16, d_mhc_sq, (uint64_t)c0, (uint64_t)C};
@@ -3091,16 +3415,16 @@ struct Glm53Engine {
           }
 
           if (!L.is_moe) {
-            emit_exl3_swiglu_mlp(d_x_norm, L.mlp_gate, L.mlp_up, L.mlp_down, d_y_tmp, C);
+            emit_exl3_swiglu_mlp(d_x_norm, L.mlp_gate, L.mlp_up, L.mlp_down, d_y_tmp, C, d_qkv_raw, 96ULL << 20);
             uint64_t ap[8] = {pf_streams_bf16, d_y_tmp, d_y_tmp, d_mhc_post, d_mhc_comb,
                               (uint64_t)c0, (uint64_t)C, 0ULL};
-            b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 256), 1, 1, 16, 1, 1, ap, 8, 1);
+            b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 64), 1, 1, 16, 1, 1, ap, 8, 1);
             if (b70_batch_submit_async(b70) != 0) { release_pf_workspace(); return -1; }
           } else {
             uint64_t xn_c = pf_x_norm + (uint64_t)c0 * H_DIM * 2ULL;
             uint64_t ya_c = pf_y_acc  + (uint64_t)c0 * H_DIM * 4ULL;
-            // Shared expert finishes Fat Batch 4!
-            emit_exl3_swiglu_mlp(xn_c, L.mlp_gate, L.mlp_up, L.mlp_down, ya_c, C);
+            // Shared expert finishes Fat Batch 4! (d_qkv_raw 96 MiB is free during MLP!)
+            emit_exl3_swiglu_mlp(xn_c, L.mlp_gate, L.mlp_up, L.mlp_down, ya_c, C, d_qkv_raw, 96ULL << 20);
             if (split5) {
               if (submit_sub() != 0) { release_pf_workspace(); return -1; }
               b70_batch_begin(b70);
@@ -3115,17 +3439,56 @@ struct Glm53Engine {
               uint64_t ax4[3] = {xn_c, pf_q4 + (uint64_t)c0 * XPORT4_BYTES, (uint64_t)C};
               b70_batch_dispatch(b70, k_x4_pack, (uint32_t)(C * 128), 1, 1, 16, 1, 1, ax4, 3, 0);
             }
-            if (submit_sub() != 0) { release_pf_workspace(); return -1; }
-            if (do_ov_d2h) {
-              if (d2h_q.empty() && c0 - unpacked_rows >= 8192) {
-                exl3m_k3_pf_unpack_q4_slice(metal, unpacked_rows, c0 - unpacked_rows);
-                unpacked_rows = c0;
+            if (do_bcs_d2h) {
+              if (b70_batch_submit_async(b70) != 0) { release_pf_workspace(); return -1; }
+              uint32_t cur_seq = b70_ccs_seq(b70);
+              if (bcs_prev_len > 0) {
+                if (b70_bcs_d2h(b70, pf_q4 + bcs_prev_off, q4_host_base + bcs_prev_off, bcs_prev_len, bcs_prev_seq) != 0) {
+                  release_pf_workspace(); return -1;
+                }
+                if (c0 - unpacked_rows >= 8192) {
+                  exl3m_k3_pf_unpack_q4_slice(metal, unpacked_rows, c0 - unpacked_rows);
+                  unpacked_rows = c0;
+                }
               }
-              size_t base_off = (size_t)c0 * XPORT4_BYTES;
-              size_t tot_b    = (size_t)C  * XPORT4_BYTES;
-              for (size_t off = 0; off < tot_b; off += 524288ULL) {
-                size_t slen = std::min<size_t>(524288ULL, tot_b - off);
-                d2h_q.push_back({pf_q4 + base_off + off, q4_host_base + base_off + off, slen});
+              bcs_prev_off = (size_t)c0 * XPORT4_BYTES;
+              bcs_prev_len = (size_t)C  * XPORT4_BYTES;
+              bcs_prev_seq = cur_seq;
+              // Sprint 11C: Stream next group (g+1) of Layer (l-1)'s cold q4 in 4 tiny ~2.75 MiB slices via BCS0!
+              if (pend_h2d.active) {
+                int g = c0 / H2D_GRP;
+                int k_in_g = (c0 % H2D_GRP) / C_CHUNK;
+                if (g + 1 < pend_h2d.n_groups && k_in_g < 4) {
+                  int off_n = pend_h2d.grp_off[(size_t)(g + 1)];
+                  int len_n = pend_h2d.grp_off[(size_t)(g + 2)] - off_n;
+                  int sl_s = (len_n * k_in_g) / 4;
+                  int sl_e = (len_n * (k_in_g + 1)) / 4;
+                  int sl_len = sl_e - sl_s;
+                  if (sl_len > 0) {
+                    uint32_t bseq = 0u;
+                    if (b70_bcs_h2d_nowait(
+                            b70,
+                            pf_q4 + (uint64_t)((g + 1) * H2D_GRP + sl_s) * XPORT4_BYTES,
+                            pend_h2d.q4_src + (size_t)(off_n + sl_s) * XPORT4_BYTES,
+                            (size_t)sl_len * XPORT4_BYTES,
+                            0u, 1, &bseq) != 0) { release_pf_workspace(); return -1; }
+                    pend_h2d.grp_bcs_seq = bseq;
+                  }
+                }
+              }
+            } else {
+              if (submit_sub() != 0) { release_pf_workspace(); return -1; }
+              if (do_ov_d2h) {
+                if (d2h_q.empty() && c0 - unpacked_rows >= 8192) {
+                  exl3m_k3_pf_unpack_q4_slice(metal, unpacked_rows, c0 - unpacked_rows);
+                  unpacked_rows = c0;
+                }
+                size_t base_off = (size_t)c0 * XPORT4_BYTES;
+                size_t tot_b    = (size_t)C  * XPORT4_BYTES;
+                for (size_t off = 0; off < tot_b; off += 524288ULL) {
+                  size_t slen = std::min<size_t>(524288ULL, tot_b - off);
+                  d2h_q.push_back({pf_q4 + base_off + off, q4_host_base + base_off + off, slen});
+                }
               }
             }
           }
@@ -3133,6 +3496,7 @@ struct Glm53Engine {
         double ta_dt = now_ms() - ta0;
         stats.ms_b70_attn += ta_dt;
         pp_attn += ta_dt;
+        pend_h2d.active = false;
         if (!L.is_moe) continue;
 
         // 2b. MoE Routing & 4-Engine Overlapped Execution!
@@ -3183,57 +3547,74 @@ struct Glm53Engine {
         constexpr int HALF = NVME_RING_SLOTS / N_BANKS; // 16 slots per bank (3 x 16 = 48 slots!)
         bool pf_use_cached_fd = (decode_cache != 0 && T <= short_pf_cache_max);
 
-        // Sprint 8B: Analytic Global R-Sorted Heavy/Light 3-Engine Wave Scheduler!
-        //   B70 USB4 staging has fixed ~19.2 ms/exp upload + tiny ~1.8 ms/1K tok XMX compute -> crushes HEAVY experts!
-        //   M4 Metal+SME has tiny ~1.5 ms/exp overhead + steeper ~10.5 ms/1K tok compute -> crushes LIGHT experts!
-        //   Split nvme_cold_e (sorted descending by R) into b70_pool = [0..best_k-1] and m4_pool = [best_k..N-1],
-        //   skip B70 on Wave 0 (when b70_hot_e >= 8 & M4 has >= 16 light experts) to overlap 100% of b70_hot_e,
-        //   and pack each wave's B70 experts contiguously at nvme_ring[half][0..nb-1] for ONE-SHOT burst H2D!
+        // Sprint 11D: Joint Analytic Heavy-RAM + Heavy-Cold 3-Engine Wave Scheduler!
+        //   Heaviest RAM SLRU experts (R=3K..12K) get 5-10x higher payoff per USB4 byte than light cold experts,
+        //   AND their BCS0 upload overlaps 100% with wave0 NVMe read (zero extra NVMe IO, zero extra RAM/VRAM!).
         int n_cold = (int)nvme_cold_e.size();
+        int n_ram_h = (int)ram_hit_e.size();
         int n_waves = (n_cold + HALF - 1) / HALF;
         std::vector<std::vector<int>> wave_b70((size_t)n_waves), wave_m4((size_t)n_waves);
-        if (n_cold > 0) {
-          size_t r_hot = 0, r_ram = 0;
+        std::vector<int> ram_b70_e, ram_m4_e;
+        if (n_cold > 0 || n_ram_h > 0) {
+          size_t r_hot = 0;
           for (int e : b70_hot_e) r_hot += exp_pairs[e].size();
-          for (int e : ram_hit_e) r_ram += exp_pairs[e].size();
+          std::vector<size_t> pref_ram((size_t)n_ram_h + 1, 0);
+          for (int i = 0; i < n_ram_h; ++i) pref_ram[(size_t)i + 1] = pref_ram[(size_t)i] + exp_pairs[ram_hit_e[(size_t)i]].size();
+          size_t tot_ram_r = pref_ram[(size_t)n_ram_h];
           std::vector<size_t> pref_r((size_t)n_cold + 1, 0);
           for (int i = 0; i < n_cold; ++i) pref_r[(size_t)i + 1] = pref_r[(size_t)i] + exp_pairs[nvme_cold_e[(size_t)i]].size();
           size_t tot_cold_r = pref_r[(size_t)n_cold];
 
-          bool want_skip_w0 = (n_waves >= 2 && (int)b70_hot_e.size() >= 8 && T >= pf_b70_min_t);
+          const bool use_bcs_sched = (b70_has_bcs(b70) != 0);
+          const int max_b70_w = use_bcs_sched ? N_STAGE_BANK : N_STAGE_B70;
+          bool want_skip_w0 = (!use_bcs_sched && n_waves >= 2 && (int)b70_hot_e.size() >= 8 && T >= pf_b70_min_t);
           int max_b70_waves = want_skip_w0 ? (n_waves - 1) : n_waves;
           int cap_pct = (n_cold * pf_b70_pct + 50) / 100;
-          int max_k = (T >= pf_b70_min_t && pf_b70_pct > 0) ? std::min({n_cold, max_b70_waves * N_STAGE_B70, cap_pct}) : 0;
+          int max_k = (T >= pf_b70_min_t && pf_b70_pct > 0 && n_cold > 0)
+              ? std::min({n_cold, max_b70_waves * max_b70_w, cap_pct}) : 0;
+          int max_kr = (pf_ram_b70 && use_bcs_sched && T >= pf_b70_min_t && pf_b70_pct > 0)
+              ? std::min<int>(n_ram_h, std::min<int>(HALF, 2 * N_STAGE_BANK)) : 0;
 
-          int best_k = 0;
+          int best_kr = 0, best_k = 0;
           double best_t = 1e30;
           double b70_hot_ms = (double)b70_hot_e.size() * 0.4 + (double)r_hot * (pf_b70_ms_kt * 1e-3);
-          for (int k = 0; k <= max_k; ++k) {
-            double tb = b70_hot_ms + (double)k * 18.2 + (double)pref_r[(size_t)k] * (pf_b70_ms_kt * 1e-3);
-            double tm = (double)((int)ram_hit_e.size() + (n_cold - k)) * 1.5
-                      + (double)(r_ram + (tot_cold_r - pref_r[(size_t)k])) * (pf_m4_ms_kt * 1e-3);
-            double mx = (tb > tm) ? tb : tm;
-            if (mx < best_t) { best_t = mx; best_k = k; }
+          for (int kr = 0; kr <= max_kr; ++kr) {
+            size_t r_rb70 = pref_ram[(size_t)kr];
+            size_t r_rm4  = tot_ram_r - r_rb70;
+            double ram_usb_ms = (kr > 0)
+                ? std::max(0.0, (double)kr * 15.6 - (n_cold > 0 ? 35.0 : 0.0)) : 0.0;
+            for (int k = 0; k <= max_k; ++k) {
+              double b70_comp_ms = b70_hot_ms + (double)(r_rb70 + pref_r[(size_t)k]) * (pf_b70_ms_kt * 1e-3);
+              double tb = use_bcs_sched
+                  ? std::max(b70_comp_ms, ram_usb_ms + (double)k * 15.6)
+                  : (b70_comp_ms + (double)k * 18.2);
+              double tm = (double)((n_ram_h - kr) + (n_cold - k)) * 1.5
+                        + (double)(r_rm4 + (tot_cold_r - pref_r[(size_t)k])) * (pf_m4_ms_kt * 1e-3);
+              double mx = (tb > tm) ? tb : tm;
+              if (mx < best_t) { best_t = mx; best_kr = kr; best_k = k; }
+            }
           }
+          ram_b70_e.assign(ram_hit_e.begin(), ram_hit_e.begin() + best_kr);
+          ram_m4_e.assign(ram_hit_e.begin() + best_kr, ram_hit_e.end());
+
           bool skip_w0 = (want_skip_w0 && best_k > 0 && (n_cold - best_k) >= HALF);
           int w_start = skip_w0 ? 1 : 0;
-          // Sprint 8E: LPT (Longest-Processing-Time) wave balancing for BOTH b70_pool AND m4_pool!
-          // Prevents heavy M4 experts from clumping in Waves 0..4 and lagging Metal 3 waves behind B70 (collapses wnvmej!)
+          // Sprint 8E/10B: LPT wave balancing for BOTH b70_pool AND m4_pool!
           std::vector<double> b70_load((size_t)n_waves, 0.0);
           std::vector<double> m4_load((size_t)n_waves, 0.0);
-          if (skip_w0) m4_load[0] = (double)r_ram * 0.5; // Wave 0 shares Metal/AMX with ram_hit_e (tbl_slot=3)
+          if (skip_w0) m4_load[0] = (double)(tot_ram_r - pref_ram[(size_t)best_kr]) * 0.5;
           for (int i = 0; i < best_k; ++i) {
             int e = nvme_cold_e[(size_t)i];
             int best_w = -1;
             double best_l = 1e30;
             for (int w = w_start; w < n_waves; ++w) {
-              if ((int)wave_b70[(size_t)w].size() < N_STAGE_B70 && b70_load[(size_t)w] < best_l) {
+              if ((int)wave_b70[(size_t)w].size() < max_b70_w && b70_load[(size_t)w] < best_l) {
                 best_l = b70_load[(size_t)w];
                 best_w = w;
               }
             }
             wave_b70[(size_t)best_w].push_back(e);
-            b70_load[(size_t)best_w] += 18.2 + (double)exp_pairs[e].size() * (pf_b70_ms_kt * 1e-3);
+            b70_load[(size_t)best_w] += (use_bcs_sched ? 15.6 : 18.2) + (double)exp_pairs[e].size() * (pf_b70_ms_kt * 1e-3);
           }
           for (int i = best_k; i < n_cold; ++i) {
             int e = nvme_cold_e[(size_t)i];
@@ -3249,10 +3630,11 @@ struct Glm53Engine {
             m4_load[(size_t)best_w] += (double)exp_pairs[e].size() + 150.0;
           }
           if (l == N_DENSE_L && T >= 16384) {
-            fprintf(stderr, "glm53: pf_sched L%d T=%d hot=%zu(%.0fK) ram=%zu(%.0fK) cold=%d -> B70=%d(%.1f%% tok) M4=%d skip_w0=%d est=%.0fms\n",
-                    l, T, b70_hot_e.size(), r_hot / 1000.0, ram_hit_e.size(), r_ram / 1000.0,
+            fprintf(stderr, "glm53: pf_sched L%d T=%d hot=%zu(%.0fK) ram=%d(%.0fK->B70:%d/%.0fK) cold=%d -> B70=%d(%.1f%% tok) M4=%d est=%.0fms\n",
+                    l, T, b70_hot_e.size(), r_hot / 1000.0, n_ram_h, tot_ram_r / 1000.0,
+                    best_kr, pref_ram[(size_t)best_kr] / 1000.0,
                     n_cold, best_k, tot_cold_r ? 100.0 * pref_r[(size_t)best_k] / (double)tot_cold_r : 0.0,
-                    n_cold - best_k, (int)skip_w0, best_t);
+                    n_cold - best_k, best_t);
           }
         }
 
@@ -3288,12 +3670,19 @@ struct Glm53Engine {
         // Use 100% exact FP16 Metal for short prompts (T < 4096 -> top1>=0.988, KL<=0.0030!),
         // and full 8-core BF16 SME (pf_amx_pct) for large prefills (T >= 4096)!
         const int eff_amx_pct = (T >= 4096) ? pf_amx_pct : 0;
-        bool host_has_work = (!ram_hit_e.empty() || !nvme_cold_e.empty());
+        bool host_has_work = (!ram_m4_e.empty() || !nvme_cold_e.empty());
         bool begin_waited = false;
         bool amx_ran_layer = false;
         if (host_has_work) {
           double tu1 = now_ms();
-          if (do_ov_d2h) {
+          if (do_bcs_d2h) {
+            if (bcs_prev_len > 0) {
+              if (b70_bcs_d2h(b70, pf_q4 + bcs_prev_off, q4_host_base + bcs_prev_off, bcs_prev_len, bcs_prev_seq) != 0) {
+                release_pf_workspace(); return -1;
+              }
+              bcs_prev_len = 0;
+            }
+          } else if (do_ov_d2h) {
             // 99% of pf_q4 already downloaded during b70_attn; drain only the last chunk's <= 5 slices!
             while (!d2h_q.empty()) {
               D2HSlice s = d2h_q.front();
@@ -3356,16 +3745,16 @@ struct Glm53Engine {
           warm_prot.reserve(ram_hit_e.size() + (size_t)pf_warm_per_layer + 2);
           if (promo.gid >= 0 && promo.ram_slot >= 0) warm_prot.push_back(promo.ram_slot);
         }
-        if (!ram_hit_e.empty()) {
+        if (!ram_m4_e.empty()) {
           double trs0 = now_ms();
-          size_t tot_r = 0; for (int e : ram_hit_e) tot_r += exp_pairs[e].size();
+          size_t tot_r = 0; for (int e : ram_m4_e) tot_r += exp_pairs[e].size();
           size_t amx_target = (tot_r * (size_t)eff_amx_pct) / 100ULL;
           size_t amx_acc = 0;
           std::vector<Exl3AmxK3Pf::BatchJob> ajobs;
           std::vector<const void *> m_ptrs;
           std::vector<uint32_t> m_gids;
           std::vector<int32_t> m_pu, m_pr; std::vector<float> m_pw;
-          for (int e : ram_hit_e) {
+          for (int e : ram_m4_e) {
             int gid = base_gid + e;
             int sl = lru.contains(gid);
             if (do_warm_ram && sl >= 0) warm_prot.push_back(sl);
@@ -3399,13 +3788,23 @@ struct Glm53Engine {
         }
         const size_t warm_cap = warm_prot.size() + (size_t)pf_warm_per_layer;
 
-        // Helper to dispatch a list of (b70_slot, expert_e) onto B70 XMX DPAS (MB=64 / MB=16)!
-        auto run_b70_experts = [&](const std::vector<std::pair<int, int>> &list, bool async_mode = false) -> int {
+        // Helper to dispatch a list of (b70_slot, expert_e) onto B70 XMX DPAS (Two-Stage K3 VNNI for R>=256, MB=64/16 for light)!
+        auto run_b70_experts = [&](const std::vector<std::pair<int, int>> &list, bool async_mode = false, uint32_t wait_bcs_seq = 0) -> int {
+          // Sprint 11B: Run all heavy experts (R >= moe_vnni_min_r) via Two-Stage K3 Dequant ONCE + XMX 32x32 VNNI!
+          uint32_t rem_bcs_wait = wait_bcs_seq;
+          bool v_open = false;
+          int v_chunks = 0;
           std::vector<int> g64_sl, g64_cn, g64_rw; std::vector<float> g64_ws;
           std::vector<int> g16_sl, g16_cn, g16_rw; std::vector<float> g16_ws;
+          const bool can_vnni = (use_moe_vnni && e_deq_vnni[3] && e_gemm_vnni && k_vnni_had && k_vnni_acc);
           for (const auto &se : list) {
             int bsl = se.first, e = se.second;
             const auto &prs = exp_pairs[e];
+            if (can_vnni && (int)prs.size() >= moe_vnni_min_r) {
+              if (emit_b70_moe_heavy_vnni(pf_x_norm, pf_y_acc, b70_sc_pool, b70_tr_pool, bsl, prs,
+                                          async_mode, rem_bcs_wait, v_open, v_chunks) != 0) return -1;
+              continue;
+            }
             size_t i = 0;
             while (i < prs.size()) {
               size_t rem = prs.size() - i;
@@ -3428,24 +3827,42 @@ struct Glm53Engine {
               }
             }
           }
+          if (v_open) {
+            if (async_mode) { if (b70_batch_submit_async(b70) != 0) return -1; }
+            else            { if (b70_batch_submit(b70, 60.0) < 0) return -1; }
+          }
+          // Sprint 10C: Pack up to 4 B70_GRP_BATCH waves per single b70_batch_submit_async (4x fewer USB submits!)
+          bool did_wait_bcs = (rem_bcs_wait == 0u);
+          int in_batch = 0;
+          auto flush_moe_batch = [&]() -> int {
+            if (in_batch == 0) return 0;
+            in_batch = 0;
+            if (async_mode) return (b70_batch_submit_async(b70) == 0) ? 0 : -1;
+            return (b70_batch_submit(b70, 60.0) >= 0) ? 0 : -1;
+          };
           for (int g0 = 0; g0 < (int)g64_sl.size(); g0 += B70_GRP_BATCH) {
             int ng = std::min(B70_GRP_BATCH, (int)g64_sl.size() - g0);
-            b70_batch_begin(b70);
+            if (in_batch == 0) {
+              b70_batch_begin(b70);
+              if (!did_wait_bcs && rem_bcs_wait != 0) { b70_batch_wait_bcs(b70, rem_bcs_wait); did_wait_bcs = true; }
+            }
             emit_b70_moe_grp_wave(pf_x_norm, pf_y_acc, b70_sc_pool, b70_tr_pool, 64, ng,
                                   g64_sl.data() + g0, g64_cn.data() + g0,
                                   g64_rw.data() + g0 * 64, g64_ws.data() + g0 * 64);
-            if (async_mode) { if (b70_batch_submit_async(b70) != 0) return -1; }
-            else            { if (b70_batch_submit(b70, 60.0) < 0) return -1; }
+            if (++in_batch == 4) { if (flush_moe_batch() != 0) return -1; }
           }
           for (int g0 = 0; g0 < (int)g16_sl.size(); g0 += B70_GRP_BATCH) {
             int ng = std::min(B70_GRP_BATCH, (int)g16_sl.size() - g0);
-            b70_batch_begin(b70);
+            if (in_batch == 0) {
+              b70_batch_begin(b70);
+              if (!did_wait_bcs && rem_bcs_wait != 0) { b70_batch_wait_bcs(b70, rem_bcs_wait); did_wait_bcs = true; }
+            }
             emit_b70_moe_grp_wave(pf_x_norm, pf_y_acc, b70_sc_pool, b70_tr_pool, 16, ng,
                                   g16_sl.data() + g0, g16_cn.data() + g0,
                                   g16_rw.data() + g0 * 16, g16_ws.data() + g0 * 16);
-            if (async_mode) { if (b70_batch_submit_async(b70) != 0) return -1; }
-            else            { if (b70_batch_submit(b70, 60.0) < 0) return -1; }
+            if (++in_batch == 4) { if (flush_moe_batch() != 0) return -1; }
           }
+          if (flush_moe_batch() != 0) return -1;
           return 0;
         };
 
@@ -3462,6 +3879,67 @@ struct Glm53Engine {
           stats.ms_b70_moe += d_hot;
           pp_b70hot += d_hot;
         }
+        uint32_t ccs_bank_seq[2] = {0u, 0u};
+        // Sprint 11D: Upload top heavy RAM SLRU experts (<= 14) via BCS0 IN PARALLEL with wave0_reader + b70_hot_e!
+        // Reuses idle Bank 2 of nvme_ring (0 extra RAM) and staging Bank 1 (or Bank 0 + Bank 1 if > 7)!
+        if (!ram_b70_e.empty()) {
+          double trb0 = now_ms();
+          alignas(64) uint8_t rb_sc[N_STAGE_BANK * SC_BYTES_PER_EXP];
+          uint8_t *rb_tr = nvme_ring + (size_t)(2 * HALF) * TR_SLOT_BYTES;
+          int nr = (int)ram_b70_e.size();
+          if (nr <= N_STAGE_BANK) {
+            std::vector<std::pair<int, int>> rb_list; rb_list.reserve((size_t)nr);
+            for (int k = 0; k < nr; ++k) {
+              int e = ram_b70_e[(size_t)k];
+              int gid = base_gid + e;
+              int rsl = lru.contains(gid);
+              memcpy(rb_sc + (size_t)k * SC_BYTES_PER_EXP, host_scales + (size_t)gid * 18432ULL, SC_BYTES_PER_EXP);
+              memcpy(rb_tr + (size_t)k * TR_SLOT_BYTES, lru.arena + (size_t)rsl * TR_SLOT_BYTES, TR_SLOT_BYTES);
+              rb_list.push_back({N_STAGE_BANK + k, e});
+            }
+            uint32_t bseq = 0u;
+            int brc = b70_bcs_h2d_pair_nowait(
+                b70,
+                b70_sc_pool + (uint64_t)N_STAGE_BANK * SC_BYTES_PER_EXP, rb_sc, (size_t)nr * SC_BYTES_PER_EXP,
+                b70_tr_pool + (uint64_t)N_STAGE_BANK * TR_SLOT_BYTES, rb_tr, (size_t)nr * TR_SLOT_BYTES,
+                0u, &bseq);
+            if (brc != 0 || run_b70_experts(rb_list, true, bseq) != 0) {
+              if (wave0_reader.joinable()) wave0_reader.join();
+              release_pf_workspace(); return -1;
+            }
+            ccs_bank_seq[1] = b70_ccs_seq(b70);
+          } else {
+            for (int bk = 0; bk < 2; ++bk) {
+              int i0 = bk * N_STAGE_BANK;
+              int cnt = std::min(N_STAGE_BANK, nr - i0);
+              if (cnt <= 0) break;
+              int slot0 = bk * N_STAGE_BANK;
+              std::vector<std::pair<int, int>> rb_list; rb_list.reserve((size_t)cnt);
+              for (int k = 0; k < cnt; ++k) {
+                int e = ram_b70_e[(size_t)(i0 + k)];
+                int gid = base_gid + e;
+                int rsl = lru.contains(gid);
+                memcpy(rb_sc + (size_t)k * SC_BYTES_PER_EXP, host_scales + (size_t)gid * 18432ULL, SC_BYTES_PER_EXP);
+                memcpy(rb_tr + (size_t)k * TR_SLOT_BYTES, lru.arena + (size_t)rsl * TR_SLOT_BYTES, TR_SLOT_BYTES);
+                rb_list.push_back({slot0 + k, e});
+              }
+              uint32_t bseq = 0u;
+              int brc = b70_bcs_h2d_pair_nowait(
+                  b70,
+                  b70_sc_pool + (uint64_t)slot0 * SC_BYTES_PER_EXP, rb_sc, (size_t)cnt * SC_BYTES_PER_EXP,
+                  b70_tr_pool + (uint64_t)slot0 * TR_SLOT_BYTES, rb_tr, (size_t)cnt * TR_SLOT_BYTES,
+                  0u, &bseq);
+              if (brc != 0 || run_b70_experts(rb_list, true, bseq) != 0) {
+                if (wave0_reader.joinable()) wave0_reader.join();
+                release_pf_workspace(); return -1;
+              }
+              ccs_bank_seq[bk] = b70_ccs_seq(b70);
+            }
+          }
+          double d_rb = now_ms() - trb0;
+          stats.ms_b70_moe += d_rb;
+          pp_wb70 += d_rb;
+        }
         double tw0j = now_ms();
         if (wave0_reader.joinable()) wave0_reader.join();
         pp_w0j += now_ms() - tw0j;
@@ -3471,6 +3949,8 @@ struct Glm53Engine {
         if (!nvme_cold_e.empty()) {
           std::thread next_reader;
           alignas(64) uint8_t sc_pack[N_STAGE_B70 * SC_BYTES_PER_EXP];
+          const bool use_bcs_wave = (b70_has_bcs(b70) != 0);
+          int bcs_pb = 0;
 
           for (int w = 0; w < n_waves; ++w) {
             int cur_bank  = w % N_BANKS;
@@ -3573,20 +4053,47 @@ struct Glm53Engine {
               double tb_st = now_ms();
               std::vector<std::pair<int, int>> st_list;
               st_list.reserve((size_t)nb);
-              for (int k = 0; k < nb; ++k) {
-                int e   = wb[(size_t)k];
-                int gid = base_gid + e;
-                memcpy(sc_pack + (size_t)k * SC_BYTES_PER_EXP, host_scales + (size_t)gid * 18432ULL, SC_BYTES_PER_EXP);
-                st_list.push_back({k, e});
-              }
-              b70_h2d_fast_nowait(b70, b70_sc_pool, sc_pack, (size_t)nb * SC_BYTES_PER_EXP);
-              b70_h2d_fast_nowait(b70, b70_tr_pool,
-                                  nvme_ring + (size_t)(cur_bank * HALF) * TR_SLOT_BYTES,
-                                  (size_t)nb * TR_SLOT_BYTES);
-              if (run_b70_experts(st_list, true) != 0) {
-                if (next_reader.joinable()) next_reader.join();
-                release_pf_workspace();
-                return -1;
+              if (use_bcs_wave) {
+                // Sprint 10B: True hardware-concurrent BCS0 MEGA H2D (~600 MB/s) into ping-pong bank pb
+                // while CCS0 computes wave w-1 on bank (pb^1)! Zero host wait, zero compute stall!
+                int pb = bcs_pb;
+                bcs_pb ^= 1;
+                int slot0 = pb * N_STAGE_BANK;
+                for (int k = 0; k < nb; ++k) {
+                  int e   = wb[(size_t)k];
+                  int gid = base_gid + e;
+                  memcpy(sc_pack + (size_t)k * SC_BYTES_PER_EXP, host_scales + (size_t)gid * 18432ULL, SC_BYTES_PER_EXP);
+                  st_list.push_back({slot0 + k, e});
+                }
+                uint32_t bcs_w_seq = 0u;
+                int brc = b70_bcs_h2d_pair_nowait(
+                    b70,
+                    b70_sc_pool + (uint64_t)slot0 * SC_BYTES_PER_EXP, sc_pack, (size_t)nb * SC_BYTES_PER_EXP,
+                    b70_tr_pool + (uint64_t)slot0 * TR_SLOT_BYTES,
+                    nvme_ring + (size_t)(cur_bank * HALF) * TR_SLOT_BYTES, (size_t)nb * TR_SLOT_BYTES,
+                    ccs_bank_seq[pb], &bcs_w_seq);
+                if (brc != 0 || run_b70_experts(st_list, true, bcs_w_seq) != 0) {
+                  if (next_reader.joinable()) next_reader.join();
+                  release_pf_workspace();
+                  return -1;
+                }
+                ccs_bank_seq[pb] = b70_ccs_seq(b70);
+              } else {
+                for (int k = 0; k < nb; ++k) {
+                  int e   = wb[(size_t)k];
+                  int gid = base_gid + e;
+                  memcpy(sc_pack + (size_t)k * SC_BYTES_PER_EXP, host_scales + (size_t)gid * 18432ULL, SC_BYTES_PER_EXP);
+                  st_list.push_back({k, e});
+                }
+                b70_h2d_fast_nowait(b70, b70_sc_pool, sc_pack, (size_t)nb * SC_BYTES_PER_EXP);
+                b70_h2d_fast_nowait(b70, b70_tr_pool,
+                                    nvme_ring + (size_t)(cur_bank * HALF) * TR_SLOT_BYTES,
+                                    (size_t)nb * TR_SLOT_BYTES);
+                if (run_b70_experts(st_list, true) != 0) {
+                  if (next_reader.joinable()) next_reader.join();
+                  release_pf_workspace();
+                  return -1;
+                }
               }
               double d_wb = now_ms() - tb_st;
               stats.ms_b70_moe += d_wb;
@@ -3606,6 +4113,7 @@ struct Glm53Engine {
         std::vector<uint32_t> h_tidx;
         bool use_compact_x4 = false;
         bool compact_unpacked = false;
+        bool deferred_post = false;
         if (host_has_work) {
           double tw_m = now_ms();
           exl3m_k3_pf_wait_compute(metal, &stats.ms_metal_gpu);
@@ -3616,7 +4124,7 @@ struct Glm53Engine {
           bool piped_x4_done = false;
           if (use_x4) {
             std::vector<uint8_t> h_touch((size_t)T, 0);
-            for (int e : ram_hit_e) for (const auto &pr : exp_pairs[e]) h_touch[pr.first] = 1;
+            for (int e : ram_m4_e) for (const auto &pr : exp_pairs[e]) h_touch[pr.first] = 1;
             for (int w = 0; w < n_waves; ++w)
               for (int e : wave_m4[(size_t)w])
                 for (const auto &pr : exp_pairs[e]) h_touch[pr.first] = 1;
@@ -3627,7 +4135,54 @@ struct Glm53Engine {
             if ((int)h_tidx.size() < T) {
               use_compact_x4 = true;
               const int nt = (int)h_tidx.size();
-              if (nt >= 8192 && (!amx_ran_layer || amx_pf.use_bf16_y)) {
+              // Sprint 11C: Cross-Layer BCS0-Overlapped h2dq4!
+              // Pack q4 -> nvme_ring (1 ms memcpy), upload h_tidx -> d_moe_meta + Group 0 -> pf_q4[0..8192),
+              // then stream Groups 1..N-1 via BCS0 100% INSIDE Layer (l+1)'s b70_attn window (saves ~7 s)!
+              if (pf_overlap_h2d && do_bcs_d2h && (l + 1 < N_LAYERS) && T >= 16384 && nt >= 8192 &&
+                  (!amx_ran_layer || amx_pf.use_bf16_y) &&
+                  (size_t)nt * XPORT4_BYTES <= (size_t)NVME_RING_SLOTS * TR_SLOT_BYTES &&
+                  ((size_t)nt * 4ULL + 255ULL) <= (4ULL << 20)) {
+                void *amx_p = amx_ran_layer ? amx_pf.bf16_ptr() : nullptr;
+                size_t amx_b = amx_ran_layer ? amx_pf.bf16_bytes() : 0;
+                exl3m_k3_pf_pack_idx_q4(metal, h_tidx.data(), nt, amx_p, amx_b, &stats.ms_metal_gpu);
+                memcpy(nvme_ring, exl3m_k3_pf_q4_ptr(metal), (size_t)nt * XPORT4_BYTES);
+                double d_ew0 = now_ms() - tw_m;
+                stats.ms_metal += d_ew0; pp_endw += d_ew0;
+
+                int n_grps = (T + H2D_GRP - 1) / H2D_GRP;
+                pend_h2d.grp_off.assign((size_t)n_grps + 1, 0);
+                int p_idx = 0;
+                for (int g = 0; g < n_grps; ++g) {
+                  int lim = std::min(T, (g + 1) * H2D_GRP);
+                  while (p_idx < nt && (int)h_tidx[(size_t)p_idx] < lim) p_idx++;
+                  pend_h2d.grp_off[(size_t)(g + 1)] = p_idx;
+                }
+                double tu_g0 = now_ms();
+                size_t idx_bytes = ((size_t)nt * 4ULL + 255ULL) & ~255ULL;
+                if (h_tidx.size() * 4ULL < idx_bytes) h_tidx.resize(idx_bytes / 4ULL, 0u);
+                uint32_t bseq_g0 = 0u;
+                if (b70_bcs_h2d_nowait(b70, d_moe_meta, h_tidx.data(), idx_bytes, 0u, 0, &bseq_g0) != 0) {
+                  release_pf_workspace(); return -1;
+                }
+                int len0 = pend_h2d.grp_off[1];
+                if (len0 > 0) {
+                  if (b70_bcs_h2d_nowait(b70, pf_q4, nvme_ring, (size_t)len0 * XPORT4_BYTES, 0u, 1, &bseq_g0) != 0) {
+                    release_pf_workspace(); return -1;
+                  }
+                }
+                double d_g0 = now_ms() - tu_g0;
+                stats.ms_usb += d_g0; pp_h2dq4 += d_g0;
+
+                pend_h2d.active      = true;
+                pend_h2d.nt          = nt;
+                pend_h2d.n_groups    = n_grps;
+                pend_h2d.q4_src      = nvme_ring;
+                pend_h2d.idx_va      = d_moe_meta;
+                pend_h2d.grp_bcs_seq = bseq_g0;
+                piped_x4_done    = true;
+                compact_unpacked = true;
+                deferred_post    = true;
+              } else if (nt >= 8192 && (!amx_ran_layer || amx_pf.use_bf16_y)) {
                 // Sprint 9C: 4-slice pipelined (Metal pf_pack_idx_q4 || USB4 h2dq4 || B70 k_x4_unpack_idx)!
                 // Hides ~75% of Metal pack + ~75% of B70 unpack behind the ~300 ms USB4 h2dq4 stream!
                 void *amx_p = amx_ran_layer ? amx_pf.bf16_ptr() : nullptr;
@@ -3639,7 +4194,13 @@ struct Glm53Engine {
                 stats.ms_metal += d_ew0; pp_endw += d_ew0;
 
                 double tu_idx = now_ms();
-                b70_h2d_fast_nowait(b70, pf_top_id, h_tidx.data(), (size_t)nt * 4ULL);
+                if (b70_has_bcs(b70)) {
+                  size_t idx_bytes = ((size_t)nt * 4ULL + 255ULL) & ~255ULL;
+                  if (h_tidx.size() * 4ULL < idx_bytes) h_tidx.resize(idx_bytes / 4ULL, 0u);
+                  b70_bcs_h2d_nowait(b70, pf_top_id, h_tidx.data(), idx_bytes, 0u, 0, nullptr);
+                } else {
+                  b70_h2d_fast_nowait(b70, pf_top_id, h_tidx.data(), (size_t)nt * 4ULL);
+                }
                 double d_idx = now_ms() - tu_idx;
                 stats.ms_usb += d_idx; pp_h2dq4 += d_idx;
 
@@ -3658,13 +4219,21 @@ struct Glm53Engine {
                   stats.ms_metal += d_pk; pp_endw += d_pk;
 
                   double tu_s = now_ms();
-                  b70_h2d_fast_nowait(b70, pf_q4 + (uint64_t)off * XPORT4_BYTES,
-                                      q4_p + (size_t)off * XPORT4_BYTES, (size_t)len * XPORT4_BYTES);
+                  uint32_t bcs_q4_seq = 0u;
+                  if (b70_has_bcs(b70)) {
+                    b70_bcs_h2d_nowait(b70, pf_q4 + (uint64_t)off * XPORT4_BYTES,
+                                       q4_p + (size_t)off * XPORT4_BYTES, (size_t)len * XPORT4_BYTES,
+                                       0u, 1, &bcs_q4_seq);
+                  } else {
+                    b70_h2d_fast_nowait(b70, pf_q4 + (uint64_t)off * XPORT4_BYTES,
+                                        q4_p + (size_t)off * XPORT4_BYTES, (size_t)len * XPORT4_BYTES);
+                  }
                   double d_us = now_ms() - tu_s;
                   stats.ms_usb += d_us; pp_h2dq4 += d_us;
 
                   double tpo_s = now_ms();
                   b70_batch_begin(b70);
+                  if (bcs_q4_seq != 0u) b70_batch_wait_bcs(b70, bcs_q4_seq);
                   for (int i0 = 0; i0 < len; i0 += 16384) {
                     int cn = std::min(16384, len - i0);
                     uint64_t au[4] = {pf_q4 + (uint64_t)(off + i0) * XPORT4_BYTES,
@@ -3723,6 +4292,7 @@ struct Glm53Engine {
         }
 
         // Apply cold y + mHC FFN post-apply across T tokens in C_CHUNK slices!
+        if (deferred_post) continue;
         double tpo0 = now_ms();
         if (host_has_work && use_x4 && use_compact_x4 && !compact_unpacked && !h_tidx.empty()) {
           b70_batch_begin(b70);
@@ -3734,25 +4304,38 @@ struct Glm53Engine {
           }
           if (b70_batch_submit_async(b70) != 0) { release_pf_workspace(); return -1; }
         }
-        for (int c0 = 0; c0 < T; c0 += C_CHUNK) {
-          int C = std::min(C_CHUNK, T - c0);
-          if (host_has_work && !use_x4) {
+        // Sprint 10C: Single-batch vectorized mHC FFN post-apply when use_x4 (42 batches vs 3,864 -> post 2.57s -> 0.04s!)
+        if (!host_has_work || use_x4) {
+          b70_batch_begin(b70);
+          for (int c0 = 0; c0 < T; c0 += 16384) {
+            int C = std::min(16384, T - c0);
+            uint64_t ya_c = pf_y_acc + (uint64_t)c0 * H_DIM * 4ULL;
+            if (host_has_work && use_x4 && !use_compact_x4) {
+              uint64_t au[3] = {pf_q4 + (uint64_t)c0 * XPORT4_BYTES, ya_c, (uint64_t)C};
+              b70_batch_dispatch(b70, k_x4_unpack, (uint32_t)(C * 128), 1, 1, 16, 1, 1, au, 3, 1);
+            }
+            uint64_t ap[8] = {pf_streams_bf16, ya_c, d_y_tmp,
+                              pf_mhc_post + (uint64_t)c0 * 4ULL * 4ULL,
+                              pf_mhc_comb + (uint64_t)c0 * 16ULL * 4ULL,
+                              (uint64_t)c0, (uint64_t)C, 0ULL};
+            b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 64), 1, 1, 16, 1, 1, ap, 8, (c0 + C >= T) ? 1 : 0);
+          }
+          if (b70_batch_submit_async(b70) != 0) { release_pf_workspace(); return -1; }
+        } else {
+          for (int c0 = 0; c0 < T; c0 += C_CHUNK) {
+            int C = std::min(C_CHUNK, T - c0);
             double tu2 = now_ms();
             b70_h2d_fast_nowait(b70, d_y_tmp, exl3m_k3_pf_y_ptr(metal) + (size_t)c0 * H_DIM, (size_t)C * H_DIM * 4ULL);
             stats.ms_usb += now_ms() - tu2;
+            b70_batch_begin(b70);
+            uint64_t ya_c = pf_y_acc + (uint64_t)c0 * H_DIM * 4ULL;
+            uint64_t ap[8] = {pf_streams_bf16, ya_c, d_y_tmp,
+                              pf_mhc_post + (uint64_t)c0 * 4ULL * 4ULL,
+                              pf_mhc_comb + (uint64_t)c0 * 16ULL * 4ULL,
+                              (uint64_t)c0, (uint64_t)C, 1ULL};
+            b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 64), 1, 1, 16, 1, 1, ap, 8, 1);
+            if (b70_batch_submit_async(b70) != 0) { release_pf_workspace(); return -1; }
           }
-          b70_batch_begin(b70);
-          uint64_t ya_c = pf_y_acc + (uint64_t)c0 * H_DIM * 4ULL;
-          if (host_has_work && use_x4 && !use_compact_x4) {
-            uint64_t au[3] = {pf_q4 + (uint64_t)c0 * XPORT4_BYTES, ya_c, (uint64_t)C};
-            b70_batch_dispatch(b70, k_x4_unpack, (uint32_t)(C * 128), 1, 1, 16, 1, 1, au, 3, 1);
-          }
-          uint64_t ap[8] = {pf_streams_bf16, ya_c, d_y_tmp,
-                            pf_mhc_post + (uint64_t)c0 * 4ULL * 4ULL,
-                            pf_mhc_comb + (uint64_t)c0 * 16ULL * 4ULL,
-                            (uint64_t)c0, (uint64_t)C, (host_has_work && !use_x4) ? 1ULL : 0ULL};
-          b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 256), 1, 1, 16, 1, 1, ap, 8, 1);
-          if (b70_batch_submit_async(b70) != 0) { release_pf_workspace(); return -1; }
         }
         pp_post += now_ms() - tpo0;
       } // end layer loop
@@ -4267,7 +4850,7 @@ struct Glm53Engine {
           {
             uint64_t ap[8] = {pf_streams_bf16, d_y_tmp, d_y_tmp, d_mhc_post, d_mhc_comb,
                               (uint64_t)g0, (uint64_t)C, 0ULL};
-            b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 256), 1, 1, 16, 1, 1, ap, 8, 1);
+            b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 64), 1, 1, 16, 1, 1, ap, 8, 1);
           }
           {
             uint64_t a1[5] = {pf_streams_bf16, d_mhc_xf16, d_mhc_sq, (uint64_t)g0, (uint64_t)C};
@@ -4287,7 +4870,7 @@ struct Glm53Engine {
             emit_exl3_swiglu_mlp(d_x_norm, L.mlp_gate, L.mlp_up, L.mlp_down, d_y_tmp, C);
             uint64_t ap[8] = {pf_streams_bf16, d_y_tmp, d_y_tmp, d_mhc_post, d_mhc_comb,
                               (uint64_t)g0, (uint64_t)C, 0ULL};
-            b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 256), 1, 1, 16, 1, 1, ap, 8, 1);
+            b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 64), 1, 1, 16, 1, 1, ap, 8, 1);
           } else {
             uint64_t xn_c = pf_x_norm + (uint64_t)g0 * H_DIM * 2ULL;
             uint64_t ya_c = pf_y_acc  + (uint64_t)g0 * H_DIM * 4ULL;
@@ -4392,11 +4975,20 @@ struct Glm53Engine {
       const size_t warm_cap_b = warm_prot_b.size() + (size_t)pf_warm_per_layer;
 
       auto run_b70_experts = [&](const std::vector<std::pair<int, int>> &list, bool async_mode = false) -> int {
+        uint32_t rem_bcs_wait = 0u;
+        bool v_open = false;
+        int v_chunks = 0;
+        const bool can_vnni = (use_moe_vnni && e_deq_vnni[3] && e_gemm_vnni && k_vnni_had && k_vnni_acc);
         std::vector<int> g64_sl, g64_cn, g64_rw; std::vector<float> g64_ws;
         std::vector<int> g16_sl, g16_cn, g16_rw; std::vector<float> g16_ws;
         for (const auto &se : list) {
           int bsl = se.first, e = se.second;
           const auto &prs = exp_pairs[e];
+          if (can_vnni && (int)prs.size() >= moe_vnni_min_r) {
+            if (emit_b70_moe_heavy_vnni(pf_x_norm, pf_y_acc, b70_sc_pool, b70_tr_pool, bsl, prs,
+                                        async_mode, rem_bcs_wait, v_open, v_chunks) != 0) return -1;
+            continue;
+          }
           size_t i = 0;
           while (i < prs.size()) {
             size_t rem = prs.size() - i;
@@ -4418,6 +5010,10 @@ struct Glm53Engine {
               i += (size_t)cnt;
             }
           }
+        }
+        if (v_open) {
+          if (async_mode) { if (b70_batch_submit_async(b70) != 0) return -1; }
+          else            { if (b70_batch_submit(b70, 60.0) < 0) return -1; }
         }
         for (int g0 = 0; g0 < (int)g64_sl.size(); g0 += B70_GRP_BATCH) {
           int ng = std::min(B70_GRP_BATCH, (int)g64_sl.size() - g0);
@@ -4555,7 +5151,7 @@ struct Glm53Engine {
                           pf_mhc_post + (uint64_t)c0 * 4ULL * 4ULL,
                           pf_mhc_comb + (uint64_t)c0 * 16ULL * 4ULL,
                           (uint64_t)c0, (uint64_t)C, (host_has_work && !use_x4) ? 1ULL : 0ULL};
-        b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 256), 1, 1, 16, 1, 1, ap, 8, 1);
+        b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 64), 1, 1, 16, 1, 1, ap, 8, 1);
         if (b70_batch_submit_async(b70) != 0) { release_pf_workspace(); return -1; }
       }
     } // end layer loop
@@ -4962,6 +5558,21 @@ struct Glm53Engine {
       b70_d2h_fast(b70, d_y_shared, y_b70_g4.data(), H_DIM * 4);
     }
 
+    // 2b. B70 Two-Stage Heavy MoE K=3 VNNI check (row 0)
+    std::vector<float> y_b70_vnni(H_DIM, 0.0f);
+    {
+      b70_batch_begin(b70);
+      uint64_t nz = (4ULL * H_DIM * 4ULL) / 16ULL;
+      uint64_t az[2] = {d_y_shared, nz};
+      b70_batch_dispatch(b70, k_zero, (uint32_t)((nz + 15) / 16), 1, 1, 16, 1, 1, az, 2, 1);
+      if (b70_batch_submit(b70, 10.0) < 0) return -3;
+      std::vector<std::pair<uint32_t, float>> prs = {{0, 1.0f}, {1, 1.0f}, {2, 1.0f}, {3, 1.0f}};
+      uint32_t wb = 0u; bool vo = false; int vc = 0;
+      if (emit_b70_moe_heavy_vnni(d_x_norm, d_y_shared, b70_sc_pool, b70_tr_pool, bsl, prs, false, wb, vo, vc) != 0) return -3;
+      if (vo && b70_batch_submit(b70, 10.0) < 0) return -3;
+      b70_d2h_fast(b70, d_y_shared, y_b70_vnni.data(), H_DIM * 4);
+    }
+
     // 3. M4 Metal prefill (fd32) check (row 0)
     std::vector<float> y_metal(4 * H_DIM, 0.0f);
     {
@@ -5011,13 +5622,14 @@ struct Glm53Engine {
       return sqrt(num / std::max(den, 1e-30));
     };
     double e_g4    = rel_err(y_b70.data(), y_b70_g4.data());
+    double e_vnni  = rel_err(y_b70.data(), y_b70_vnni.data());
     double e_mpf   = rel_err(y_b70.data(), y_metal.data());
     double e_mdec  = rel_err(y_b70.data(), y_mdec.data());
     double e_mdec1 = rel_err(y_b70.data(), y_mdec1.data());
     double e_amx   = rel_err(y_b70.data(), y_amx.data());
-    fprintf(stderr, "glm53 selftest: rel_err vs B70_M1 -> B70_MB4=%.2e  Metal_PF=%.2e  Metal_DEC_C4=%.2e  Metal_DEC_C1=%.2e  CPU_SME=%.2e\n",
-            e_g4, e_mpf, e_mdec, e_mdec1, e_amx);
-    return (e_g4 < 5e-3 && e_mpf < 5e-3 && e_mdec < 5e-3 && e_mdec1 < 5e-3 && e_amx < 2e-2) ? 0 : -10;
+    fprintf(stderr, "glm53 selftest: rel_err vs B70_M1 -> B70_MB4=%.2e  B70_VNNI=%.2e  Metal_PF=%.2e  Metal_DEC_C4=%.2e  Metal_DEC_C1=%.2e  CPU_SME=%.2e\n",
+            e_g4, e_vnni, e_mpf, e_mdec, e_mdec1, e_amx);
+    return (e_g4 < 5e-3 && e_vnni < 5e-3 && e_mpf < 5e-3 && e_mdec < 5e-3 && e_mdec1 < 5e-3 && e_amx < 2e-2) ? 0 : -10;
   }
 
   // Per-kernel micro-profiler for C=1024 prefill (exposes exact B70 attn/KDA/DSA/Shared/USB bottlenecks!)
@@ -5063,12 +5675,14 @@ struct Glm53Engine {
       uint64_t a3[6] = {pf_streams_bf16, d_mhc_pre, Lk.input_ln, d_x_norm, 0ULL, (uint64_t)C};
       b70_batch_dispatch(b70, k_mhc_coll, (uint32_t)C, 1, 1, 16, 1, 1, a3, 6, 1);
     });
-    time_b("mhc_post_apply_bf16", [&]() {
+    time_b("mhc_post_apply_bf16 (vec4)", [&]() {
       uint64_t ap[8] = {pf_streams_bf16, d_y_tmp, d_y_tmp, d_mhc_post, d_mhc_comb, 0ULL, (uint64_t)C, 0ULL};
-      b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 256), 1, 1, 16, 1, 1, ap, 8, 1);
+      b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 64), 1, 1, 16, 1, 1, ap, 8, 1);
     });
-    time_b("KDA qkv_proj (K5 4K->24K)", [&]() { emit_exl3(d_x_norm, Lk.kda.qkv_proj, d_qkv_raw, false, C); });
-    time_b("KDA f/g/b (5 F16 GEMMs)", [&]() {
+    time_b("KDA qkv_proj (K5 MB64)", [&]() { int sv = use_vnni_gemm; use_vnni_gemm = 0; emit_exl3(d_x_norm, Lk.kda.qkv_proj, d_qkv_raw, false, C); use_vnni_gemm = sv; });
+    time_b("KDA qkv_proj (K5 VNNI32x32)", [&]() { int sv = use_vnni_gemm; int sl2 = vnni_l2_mb; use_vnni_gemm = 1; vnni_l2_mb = 0; emit_exl3(d_x_norm, Lk.kda.qkv_proj, d_qkv_raw, false, C, 0, 0, d_qkv_conv, 96ULL << 20); use_vnni_gemm = sv; vnni_l2_mb = sl2; });
+    time_b("KDA qkv_proj (K5 VNNI L2=16M)", [&]() { int sv = use_vnni_gemm; int sl2 = vnni_l2_mb; use_vnni_gemm = 1; vnni_l2_mb = 16; emit_exl3(d_x_norm, Lk.kda.qkv_proj, d_qkv_raw, false, C, 0, 0, d_qkv_conv, 96ULL << 20); use_vnni_gemm = sv; vnni_l2_mb = sl2; });
+    time_b("KDA f/g/b (OLD f32)", [&]() {
       uint64_t fa = d_kda_ab, ga = d_kda_ab + (uint64_t)C * 128ULL * 4ULL, br = d_kda_ab + (uint64_t)C * 256ULL * 4ULL;
       emit_f16_gemm(Lk.kda.f_a, d_x_norm, fa, C, H_DIM, 128, 0, 0, 1.0f, 1);
       emit_f16_gemm(Lk.kda.f_b, fa, d_kda_fg, C, 128, 8192, 1, 0, 1.0f, 1);
@@ -5076,24 +5690,50 @@ struct Glm53Engine {
       emit_f16_gemm(Lk.kda.g_b, ga, d_kda_g,  C, 128, 8192, 1, 0, 1.0f, 1);
       emit_f16_gemm(Lk.kda.b_proj, d_x_norm, br, C, H_DIM, 64, 0, 0, 1.0f, 1);
     });
-    time_b("KDA conv_silu_pf", [&]() {
+    time_b("KDA f/g/b (NEW OutF16)", [&]() {
+      uint64_t fa = d_kda_ab, ga = d_kda_ab + (uint64_t)C * 128ULL * 4ULL, br = d_kda_ab + (uint64_t)C * 256ULL * 4ULL;
+      uint64_t afa[6] = {Lk.kda.f_a, d_x_norm, fa, (uint64_t)C, (uint64_t)H_DIM, 128ULL};
+      uint64_t aga[6] = {Lk.kda.g_a, d_x_norm, ga, (uint64_t)C, (uint64_t)H_DIM, 128ULL};
+      uint32_t g_fg = (uint32_t)((128 / 16) * ((C + 63) / 64));
+      b70_batch_dispatch(b70, e_f16_64_out16, g_fg, 1, 1, 1, 1, 1, afa, 6, 0);
+      b70_batch_dispatch(b70, e_f16_64_out16, g_fg, 1, 1, 1, 1, 1, aga, 6, 0);
+      emit_f16_gemm(Lk.kda.b_proj, d_x_norm, br, C, H_DIM, 64, 0, 0, 1.0f, 1, 1);
+      emit_f16_gemm(Lk.kda.f_b, fa, d_kda_fg, C, 128, 8192, 0, 0, 1.0f, 1, 0);
+      emit_f16_gemm(Lk.kda.g_b, ga, d_kda_g,  C, 128, 8192, 0, 0, 1.0f, 1, 1);
+    });
+    time_b("KDA conv+ngb (OLD 2-kern)", [&]() {
+      uint64_t br = d_kda_ab + (uint64_t)C * 256ULL * 4ULL, bt = d_kda_ab + (uint64_t)C * 384ULL * 4ULL;
       uint64_t ac[5] = {d_qkv_raw, Lk.kda.conv1d, Lk.kda.conv_pool, d_qkv_conv, (uint64_t)C};
       b70_batch_dispatch(b70, k_kda_conv_pf, 24576 / 16, 1, 1, 16, 1, 1, ac, 5, 1);
-    });
-    time_b("KDA norm_gate_beta", [&]() {
-      uint64_t br = d_kda_ab + (uint64_t)C * 256ULL * 4ULL, bt = d_kda_ab + (uint64_t)C * 384ULL * 4ULL;
       uint64_t an[8] = {d_qkv_conv, d_kda_fg, br, Lk.kda.A_log, Lk.kda.dt_bias, d_kda_fg, bt, (uint64_t)C};
       b70_batch_dispatch(b70, k_kda_ngb, (uint32_t)(C * 64), 1, 1, 16, 1, 1, an, 8, 1);
+    });
+    time_b("KDA conv+ngb (NEW FUSED)", [&]() {
+      uint64_t br = d_kda_ab + (uint64_t)C * 256ULL * 4ULL, bt = d_kda_ab + (uint64_t)C * 384ULL * 4ULL;
+      uint64_t acng[11] = {d_qkv_raw, Lk.kda.conv1d, Lk.kda.conv_pool, d_kda_fg, br, Lk.kda.A_log, Lk.kda.dt_bias,
+                           d_qkv_conv, d_kda_fg, bt, (uint64_t)C};
+      b70_batch_dispatch(b70, k_kda_cng_pf, (uint32_t)(((C + 7) / 8) * 64), 1, 1, 16, 1, 1, acng, 11, 1);
+      uint64_t asv[3] = {d_qkv_raw, Lk.kda.conv_pool, (uint64_t)C};
+      b70_batch_dispatch(b70, k_kda_csave_pf, 24576 / 16, 1, 1, 16, 1, 1, asv, 3, 1);
     });
     time_b("KDA delta_pf (EsimdKda4)", [&]() {
       uint64_t bt = d_kda_ab + (uint64_t)C * 384ULL * 4ULL;
       uint64_t ad[6] = {d_qkv_conv, d_kda_fg, bt, Lk.kda.S_pool, d_kda_out, (uint64_t)C};
       b70_batch_dispatch(b70, e_kda_pf, 64 * 32, 1, 1, 1, 1, 1, ad, 6, 1);
     });
-    time_b("KDA o_norm + o_proj (K5)", [&]() {
+    time_b("KDA o_norm + o_proj (MB64)", [&]() {
+      int sv = use_vnni_gemm; use_vnni_gemm = 0;
       uint64_t ao[5] = {d_kda_out, d_kda_g, Lk.kda.o_norm, d_kda_of16, (uint64_t)C};
       b70_batch_dispatch(b70, k_kda_onorm, (uint32_t)(C * 64), 1, 1, 16, 1, 1, ao, 5, 1);
       emit_exl3(d_kda_of16, Lk.kda.o_proj, d_y_tmp, false, C);
+      use_vnni_gemm = sv;
+    });
+    time_b("KDA o_norm + o_proj (VNNI)", [&]() {
+      int sv = use_vnni_gemm; use_vnni_gemm = 1;
+      uint64_t ao[5] = {d_kda_out, d_kda_g, Lk.kda.o_norm, d_kda_of16, (uint64_t)C};
+      b70_batch_dispatch(b70, k_kda_onorm, (uint32_t)(C * 64), 1, 1, 16, 1, 1, ao, 5, 1);
+      emit_exl3(d_kda_of16, Lk.kda.o_proj, d_y_tmp, false, C, 0, 0, d_qkv_raw, 96ULL << 20);
+      use_vnni_gemm = sv;
     });
     time_b("DSA full @pos=0 (dense)", [&]() {
       emit_dsa_attn(Ld.dsa, d_x_norm, d_y_tmp, C, true, 0, 0, 0, nullptr, nullptr, nullptr, 0, 0);
@@ -5104,9 +5744,56 @@ struct Glm53Engine {
     time_b("DSA full @pos=92000 (sparse)", [&]() {
       emit_dsa_attn(Ld.dsa, d_x_norm, d_y_tmp, C, true, 0, 92000, 0, nullptr, nullptr, nullptr, 0, 0);
     });
-    time_b("Shared Expert (K5 4K->2K->4K)", [&]() {
+    time_b("Shared Expert (MB64)", [&]() {
+      int sv = use_vnni_gemm; use_vnni_gemm = 0;
       emit_exl3_swiglu_mlp(d_x_norm, Lk.mlp_gate, Lk.mlp_up, Lk.mlp_down, d_y_shared, C);
+      use_vnni_gemm = sv;
     });
+    time_b("Shared Expert (VNNI32x32)", [&]() {
+      int sv = use_vnni_gemm; use_vnni_gemm = 1;
+      emit_exl3_swiglu_mlp(d_x_norm, Lk.mlp_gate, Lk.mlp_up, Lk.mlp_down, d_y_shared, C, d_qkv_raw, 96ULL << 20);
+      use_vnni_gemm = sv;
+    });
+    // Benchmark 1 heavy MoE expert with R=1024 tokens (in-bounds for PF_SMALL_T=1024!): OLD MB=64+CSR vs NEW K3 VNNI32x32!
+    if (n_b70_experts > 0) {
+      int bsl = N_STAGE_B70;
+      std::vector<std::pair<uint32_t, float>> prs1k(1024);
+      for (int i = 0; i < 1024; ++i) prs1k[i] = {(uint32_t)i, 0.25f};
+      std::vector<int> gsl(16, bsl), gcn(16, 64), grw(1024); std::vector<float> gws(1024, 0.25f);
+      for (int i = 0; i < 1024; ++i) grw[i] = i;
+      time_b("MoE K3 R=1024 (OLD MB64+CSR)", [&]() {
+        emit_b70_moe_grp_wave(pf_x_norm, pf_y_acc, b70_sc_pool, b70_tr_pool, 64, 16, gsl.data(), gcn.data(), grw.data(), gws.data());
+      });
+      {
+        uint32_t wb = 0u; bool vo = false; int vc = 0;
+        emit_b70_moe_heavy_vnni(pf_x_norm, pf_y_acc, b70_sc_pool, b70_tr_pool, bsl, prs1k, false, wb, vo, vc);
+        if (vo) b70_batch_submit(b70, 30.0);
+        double t0 = now_ms();
+        for (int it = 0; it < 5; ++it) {
+          vo = false; vc = 0; wb = 0u;
+          emit_b70_moe_heavy_vnni(pf_x_norm, pf_y_acc, b70_sc_pool, b70_tr_pool, bsl, prs1k, false, wb, vo, vc);
+          if (vo) b70_batch_submit(b70, 30.0);
+        }
+        double avg = (now_ms() - t0) / 5.0;
+        fprintf(stderr, "PROF_C1024 %-28s: %7.2f ms  (%.2f ms / 1K tok)\n", "MoE K3 R=1024 (NEW VNNI32x32)", avg, avg / 1.024);
+      }
+      // Also benchmark R=4096 (2x B_MAX=2048 chunks reusing 1 single dequant!)
+      std::vector<std::pair<uint32_t, float>> prs4k(4096);
+      for (int i = 0; i < 4096; ++i) prs4k[i] = {(uint32_t)(i & 1023), 0.25f};
+      {
+        uint32_t wb = 0u; bool vo = false; int vc = 0;
+        emit_b70_moe_heavy_vnni(pf_x_norm, pf_y_acc, b70_sc_pool, b70_tr_pool, bsl, prs4k, false, wb, vo, vc);
+        if (vo) b70_batch_submit(b70, 30.0);
+        double t0 = now_ms();
+        for (int it = 0; it < 5; ++it) {
+          vo = false; vc = 0; wb = 0u;
+          emit_b70_moe_heavy_vnni(pf_x_norm, pf_y_acc, b70_sc_pool, b70_tr_pool, bsl, prs4k, false, wb, vo, vc);
+          if (vo) b70_batch_submit(b70, 30.0);
+        }
+        double avg = (now_ms() - t0) / 5.0;
+        fprintf(stderr, "PROF_C1024 %-28s: %7.2f ms  (%.2f ms / 1K tok)\n", "MoE K3 R=4096 (NEW VNNI32x32)", avg, avg / 4.096);
+      }
+    }
     time_b("Router (F16 4K->288 + top8)", [&]() {
       emit_f16_gemm(Lk.router_w, d_x_norm, d_rt_logits, C, H_DIM, N_EXPERT, 0, 0, 1.0f, 1);
       uint64_t art[5] = {d_rt_logits, Lk.router_b, pf_top_id, pf_top_w, (uint64_t)C};
