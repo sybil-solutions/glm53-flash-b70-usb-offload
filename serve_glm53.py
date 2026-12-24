@@ -258,6 +258,13 @@ class EngineServer:
         L.g53_max_slots.argtypes   = [ctypes.c_void_p]
         L.g53_max_slots.restype    = ctypes.c_int
         L.g53_set_mtp_k.argtypes   = [ctypes.c_void_p, ctypes.c_int]
+        L.g53_set_mtp_mode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.g53_set_ngram_k.argtypes  = [ctypes.c_void_p, ctypes.c_int]
+        L.g53_set_ngram_mtp_conf.argtypes = [ctypes.c_void_p, ctypes.c_float]
+        L.g53_set_spec_scratch.argtypes   = [ctypes.c_void_p, ctypes.c_int]
+        L.g53_set_split_miss_min.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.g53_set_promo_fix.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.g53_set_dec_nvme_thr.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.g53_set_pf_knobs.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
         L.g53_set_decode_knobs.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_int]
         L.g53_set_cache_knobs.argtypes  = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
@@ -707,6 +714,20 @@ async def tune_ep(request: Request):
     if "mtp_k" in body:
         srv.mtp_k = int(body["mtp_k"])
         srv.lib.g53_set_mtp_k(srv.eng, srv.mtp_k)
+    if "mtp_mode" in body:
+        srv.lib.g53_set_mtp_mode(srv.eng, int(body["mtp_mode"]))
+    if "ngram_k" in body:
+        srv.lib.g53_set_ngram_k(srv.eng, int(body["ngram_k"]))
+    if "ngram_mtp_conf" in body:
+        srv.lib.g53_set_ngram_mtp_conf(srv.eng, ctypes.c_float(float(body["ngram_mtp_conf"])))
+    if "spec_scratch" in body:
+        srv.lib.g53_set_spec_scratch(srv.eng, int(body["spec_scratch"]))
+    if "split_miss_min" in body:
+        srv.lib.g53_set_split_miss_min(srv.eng, int(body["split_miss_min"]))
+    if "promo_fix" in body:
+        srv.lib.g53_set_promo_fix(srv.eng, int(body["promo_fix"]))
+    if "dec_nvme_thr" in body:
+        srv.lib.g53_set_dec_nvme_thr(srv.eng, int(body["dec_nvme_thr"]))
     srv.lib.g53_set_pf_knobs(
         srv.eng,
         int(body.get("b70_pct", -1)),
@@ -1116,9 +1137,9 @@ def main():
     ap.add_argument("--model-dir", default="/Users/sero/models/glm53-flash-exl3-3.05bpw")
     ap.add_argument("--b70-dir", default="/Users/sero/b70-glm53")
     ap.add_argument("--b70-experts", type=int, default=-1)
-    ap.add_argument("--ram-slots", type=int, default=800)
+    ap.add_argument("--ram-slots", type=int, default=880)
     ap.add_argument("--max-ctx", type=int, default=131072)
-    ap.add_argument("--mtp-k", type=int, default=0)
+    ap.add_argument("--mtp-k", type=int, default=4)
     ap.add_argument("--reasoning-effort", default="low", choices=["low", "high", "max"])
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()

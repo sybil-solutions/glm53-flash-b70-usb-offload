@@ -49,6 +49,7 @@ int          exl3m_k3_run(Exl3MetalK3 *ctx, const uint16_t *x_fp16, int m_rows,
                           const uint32_t *row_idx, const float *weights,
                           float *y_out_fp32, double *gpu_ms_out);
 int          exl3m_k3_register_extra(Exl3MetalK3 *ctx, void *base, size_t len);
+int          exl3m_k3_bind_chunk(Exl3MetalK3 *ctx, int chunk_idx, void *base, size_t len);
 int          exl3m_k3_pf_ensure_cap(Exl3MetalK3 *ctx, int n_tok);
 void        *exl3m_k3_pf_q4_ptr(Exl3MetalK3 *ctx);
 int          exl3m_k3_pf_zero_y_async(Exl3MetalK3 *ctx, int n_tok);
@@ -175,8 +176,9 @@ struct DsaWeightsVA {
   uint64_t k_pool   = 0; // [max_ctx/4, 128] FP16
   uint64_t tail_k   = 0; // [MAX_SLOTS, 4, 128] FP32
   uint64_t tail_g   = 0; // [MAX_SLOTS, 4, 128] FP32
-  // MTP checkpoint for Slot 0 tail
+  // MTP checkpoint + replay buffers for Slot 0 tail
   uint64_t tail_k_ckpt = 0, tail_g_ckpt = 0;
+  uint64_t replay_idx_k = 0, replay_idx_g = 0; // [8, 128] FP32 (exact DSA rollback for M=2..8!)
 };
 
 struct KdaWeightsVA {
@@ -445,6 +447,9 @@ struct Glm53Engine {
   static constexpr int N_STAGE_B70  = 14;  // 2 x 7 ping-pong B70 staging slots [0..6] / [7..13] for BCS0 || CCS0!
   static constexpr int N_STAGE_BANK = 7;   // slots per ping-pong bank when BCS0 async copy engine is active
   static constexpr int NVME_RING_SLOTS = 48; // 48 x 9.0 MiB = 432 MiB triple-buffered NVMe ring (3 x 16 -> ZERO wnvmej stall!)
+  static constexpr int PF_DEC_RING_SLOTS = 16; // nvme_ring[0..15] for decode L+1 prefetch
+  static constexpr int MTP_RING_OFF      = 16; // nvme_ring[16..47] (32 slots = 288 MiB ZERO extra RAM!) for Zero-VRAM-Tax MTP Metal LRU
+  static constexpr int MTP_RING_SLOTS    = 32;
   static constexpr int B70_GRP_BATCH   = 16; // groups per B70 MoE MB=64 wave (16 x 64 = 1024 rows)
 
   B70Ctx *b70 = nullptr;
@@ -471,11 +476,20 @@ struct Glm53Engine {
   size_t nvme_ring_bytes = 0;
   int pf_ring_gid[NVME_RING_SLOTS];
   int pf_ring_head = 0;
+  // Dedicated persistent M4-Metal MTP Layer 45 expert LRU (bound to Metal chunk 6 -> NEVER wiped by prefill!)
+  uint8_t *mtp_arena = nullptr;
+  size_t mtp_arena_bytes = 0;
+  int mtp_ram_slots = 96; // 96 x 9 MiB = 864 MiB (covers ~80-90% of MTP picks in ~2.5 ms/draft!)
+  std::vector<int> mtp_ring_eid;
+  std::vector<uint64_t> mtp_ring_age;
+  uint64_t mtp_ring_tick = 0;
+  std::vector<int> slot0_history; // prompt + generated token history for zero-VRAM N-gram prompt-lookup drafting!
 
   // Persistent multi-threaded NVMe pread pool (sorts by (fd, off) for sequential SSD throughput!)
   struct NvmeReq { int fd; uint64_t off; void *dst; size_t len; };
   struct NvmePool {
     int n_threads = 16;
+    int active_thr = 16;
     std::vector<std::thread> workers;
     std::mutex call_mtx, mtx;
     std::condition_variable cv, done_cv;
@@ -488,25 +502,30 @@ struct Glm53Engine {
 
     void init(int nt = 16) {
       n_threads = std::max(1, nt);
+      active_thr = n_threads;
       stop = false; async_active = false; gen = 0;
       for (int i = 0; i < n_threads; ++i) {
-        workers.emplace_back([this]() {
+        workers.emplace_back([this, i]() {
           pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
           setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_IMPORTANT);
           uint64_t seen = 0;
           for (;;) {
+            int my_lim = 0;
             {
               std::unique_lock<std::mutex> lk(mtx);
               cv.wait(lk, [&]() { return gen != seen || stop; });
               if (stop) return;
               seen = gen;
+              my_lim = active_thr;
             }
-            const int N = (int)cur_reqs.size();
-            for (;;) {
-              int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-              if (idx >= N) break;
-              const NvmeReq &r = cur_reqs[(size_t)idx];
-              read_file_exact(r.fd, r.dst, r.len, r.off);
+            if (i < my_lim) {
+              const int N = (int)cur_reqs.size();
+              for (;;) {
+                int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= N) break;
+                const NvmeReq &r = cur_reqs[(size_t)idx];
+                read_file_exact(r.fd, r.dst, r.len, r.off);
+              }
             }
             {
               std::lock_guard<std::mutex> lk(mtx);
@@ -518,7 +537,7 @@ struct Glm53Engine {
       }
     }
 
-    void start_async(std::vector<NvmeReq> &reqs) {
+    void start_async(std::vector<NvmeReq> &reqs, int max_thr = 0) {
       if (reqs.empty()) return;
       if (reqs.size() > 1) {
         std::sort(reqs.begin(), reqs.end(), [](const NvmeReq &a, const NvmeReq &b) {
@@ -529,6 +548,7 @@ struct Glm53Engine {
         std::lock_guard<std::mutex> lk(mtx);
         cur_reqs.swap(reqs);
         next_idx.store(0, std::memory_order_relaxed);
+        active_thr = (max_thr > 0 && max_thr < n_threads) ? max_thr : n_threads;
         done_cnt = 0;
         async_active = true;
         gen++;
@@ -732,28 +752,38 @@ struct Glm53Engine {
   std::vector<uint32_t> csr_stamp;
   uint32_t csr_gen = 0;
   std::vector<int> csr_tok2k, csr_head, csr_cnt, csr_next, csr_gt_tmp, csr_act_tok, csr_off, csr_gt;
-  int mtp_mode       = 0;     // bit0=swap_eh, bit1=raw_pre_final_norm, bit2=raw_pre_shared_norm
+  int mtp_mode       = 6;     // Sprint 12B winner: bit1=raw_pre_final_norm, bit2=raw_pre_shared_norm (exact GLM-5 MTP!)
   int mtp_debug      = 0;     // print draft vs verify tokens for debugging
+  int mtp_offload    = 0;     // Sprint 12E/F: 0 = B70-resident MTP (4.9 ms/call, 6.3x faster drafting!) + 880 RAM SLRU!
+  int ngram_k        = 7;     // Sprint 12C: Hybrid MTP-gated N-gram prompt-lookup max draft tokens (0 = off, greedy lossless!)
+  float ngram_mtp_conf = 0.20f; // Sprint 12C: min MTP prob to accept an N-gram token (0 = blind N-gram; >0 = MTP-verified N-gram!)
+  int spec_scratch   = 1;     // Sprint 12C: 1 = load 1-off speculative row>=1 misses into nvme_ring[16..63] (chunk 7 -> 0 RamLruK3 eviction!)
+  int split_miss_min = 8;     // Sprint 12H: exact sweet spot (full-QD on C=1 1..7 misses, 2/3:1/3 overlap on C=4 8..16 misses -> +20.9% C=4 & +13.2% C=1!)
+  int promo_sync_fix = 1;     // Sprint 12F: 1 = overlap non-blocking BCS0 dyn_promo inside NVMe reads (0 ms exposed stall!)
+  int dec_nvme_thr   = 16;    // Sprint 12C: configurable decode NVMe worker thread cap (tune XNU UBC contention!)
+  int ubc_warm_n     = 0;     // Sprint 12C: optional startup UBC pre-warm count (deduplicated Tier-2.5 RAM!)
+  int mtp_ubc_warm   = 1;     // Sprint 12D: 1 = pre-warm all 288 MTP experts into clean macOS UBC at startup (~1.1 s -> 12x faster mtp_draft!)
+  std::vector<uint8_t> exp_in_ubc_tier; // 1 for Tier-2.5 UBC pre-warmed main experts (prefill hits UBC without polluting it!)
   int dyn_promo      = 1;     // dynamic exclusive CLOCK promotion from RAM SLRU -> B70 (protects top-10% universal prior!)
   int promo_min_hits = 2;     // min RAM SLRU hits before promoting (proven optimal 2.65 tok/s C=1 in S10D cold A/B!)
   int layer_prefetch = 1;     // Layer-Ahead Router Prefetch (L+1 router on L's x_norm -> async NVMe into nvme_ring!)
   int pf_ahead_max   = 1;     // surgical top-1 L+1 miss prefetch (proven +15.3% cold C=1 vs pf=2 on 2.23 GB/s SSD!)
   int pf_scale_m     = 0;     // keep surgical top-1 prefetch even at M>=3 (proven faster than pf=2 on 2.23 GB/s SSD!)
-  float mtp_conf     = 0.45f; // confidence-gated adaptive MTP per-token prob threshold (0 = fixed K_dft)
-  float mtp_cum_conf = 0.25f; // cumulative draft prob threshold
+  float mtp_conf     = 0.85f; // Sprint 12C: NVMe-calibrated high-confidence adaptive MTP per-token prob threshold
+  float mtp_cum_conf = 0.65f; // Sprint 12C: cumulative draft prob threshold
   int use_rec_kda    = 1;     // pre-recorded static B70 batches for Dense/KDA/MTP ckpt!
-  int decode_cache   = 1;     // 1 = F_NOCACHE=0 on decode_shard_fds (Tier-2.5 macOS UBC: +35% C1, 3.73 C4, 0 MB swap!)
+  int decode_cache   = 1;     // Sprint 12H: 1 = F_NOCACHE=0 Tier-2.5 macOS UBC (2.53 tok/s C=1, 3.58 tok/s C=4, -7.65s C=4 TTFT, 0 MiB swap!)
   int short_pf_cache_max = 0; // keep cold short prefill F_NOCACHE=1 -> prevents UBC pollution & keeps C4 TTFT ~23.6 s!
   int pf_defer_restore   = 1; // 1 = return token 0 immediately after giant prefill, restore tail B70 in idle slices!
   int pf_warm_ram_max    = 0; // keep RAM SLRU protected from short-prompt prefill churn (UBC covers cold experts!)
   int pf_warm_per_layer  = 0;
   int promo_chunk_hi_mb  = 4; // hidden 4 MiB BCS0 dyn_promo chunk (~7 ms hidden behind NVMe misses; S10D cold A/B winner!)
 
-  // Lazily pre-recorded static B70 batches for Slot-0 decode (M = 1..6, save_replay = 0/1, prev_has_cold = 0/1, pf_on = 0/1)
-  B70Recorded rec_dense[7][2] = {};
-  B70Recorded rec_kda_a[N_LAYERS][7][2][2][2] = {};
+  // Lazily pre-recorded static B70 batches for Slot-0 decode (M = 1..8, save_replay = 0/1, prev_has_cold = 0/1, pf_on = 0/1)
+  B70Recorded rec_dense[9][2] = {};
+  B70Recorded rec_kda_a[N_LAYERS][9][2][2][2] = {};
   B70Recorded rec_ckpt_save{};
-  B70Recorded rec_ckpt_replay[7] = {};
+  B70Recorded rec_ckpt_replay[9] = {};
 
   Glm53Stats stats;
 
@@ -978,9 +1008,19 @@ struct Glm53Engine {
     if (const char *s = getenv("GLM53_VNNI_GEMM"))    use_vnni_gemm  = atoi(s);
     if (const char *s = getenv("GLM53_MOE_VNNI"))     use_moe_vnni   = atoi(s);
     if (const char *s = getenv("GLM53_MOE_VNNI_MIN_R")) moe_vnni_min_r = std::max(32, atoi(s));
-    if (const char *s = getenv("GLM53_MTP_MODE"))     mtp_mode       = atoi(s);
-    if (const char *s = getenv("GLM53_MTP_DEBUG"))    mtp_debug      = atoi(s);
-    if (const char *s = getenv("GLM53_DYN_PROMO"))      dyn_promo      = atoi(s);
+    if (const char *s = getenv("GLM53_MTP_MODE"))      mtp_mode       = atoi(s);
+    if (const char *s = getenv("GLM53_MTP_DEBUG"))     mtp_debug      = atoi(s);
+    if (const char *s = getenv("GLM53_MTP_OFFLOAD"))   mtp_offload    = atoi(s);
+    if (const char *s = getenv("GLM53_MTP_RAM_SLOTS")) mtp_ram_slots  = std::clamp(atoi(s), 16, 256);
+    if (const char *s = getenv("GLM53_NGRAM_K"))       ngram_k        = std::clamp(atoi(s), 0, 7);
+    if (const char *s = getenv("GLM53_NGRAM_MTP_CONF")) ngram_mtp_conf = (float)atof(s);
+    if (const char *s = getenv("GLM53_SPEC_SCRATCH"))  spec_scratch   = atoi(s);
+    if (const char *s = getenv("GLM53_SPLIT_MISS_MIN")) split_miss_min = std::clamp(atoi(s), 2, 64);
+    if (const char *s = getenv("GLM53_PROMO_FIX"))     promo_sync_fix = atoi(s);
+    if (const char *s = getenv("GLM53_DEC_NVME_THR"))  dec_nvme_thr   = std::clamp(atoi(s), 1, 32);
+    if (const char *s = getenv("GLM53_UBC_WARM_N"))    ubc_warm_n     = std::max(0, atoi(s));
+    if (const char *s = getenv("GLM53_MTP_UBC_WARM"))  mtp_ubc_warm   = atoi(s);
+    if (const char *s = getenv("GLM53_DYN_PROMO"))     dyn_promo      = atoi(s);
     if (const char *s = getenv("GLM53_PROMO_HITS"))     promo_min_hits = std::max(1, atoi(s));
     if (const char *s = getenv("GLM53_LAYER_PREFETCH")) layer_prefetch = atoi(s);
     if (const char *s = getenv("GLM53_PF_AHEAD_MAX"))   pf_ahead_max   = std::clamp(atoi(s), 0, 16);
@@ -996,6 +1036,9 @@ struct Glm53Engine {
     if (const char *s = getenv("GLM53_PROMO_CHUNK_MB")) promo_chunk_hi_mb  = std::clamp(atoi(s), 1, 9);
     for (int i = 0; i < NVME_RING_SLOTS; ++i) pf_ring_gid[i] = -1;
     pf_ring_head = 0;
+    mtp_ring_eid.assign((size_t)mtp_ram_slots, -1);
+    mtp_ring_age.assign((size_t)mtp_ram_slots, 0);
+    mtp_ring_tick = 0;
 
     // 1. Parse G53M binary manifest
     FILE *mf = fopen(manifest_path, "rb");
@@ -1212,8 +1255,10 @@ struct Glm53Engine {
         L.dsa.tail_k       = valloc((uint64_t)MAX_SLOTS * 4ULL * 128ULL * 4ULL, 0).va;
         L.dsa.tail_g       = valloc((uint64_t)MAX_SLOTS * 4ULL * 128ULL * 4ULL, 0).va;
         if (has_mtp) {
-          L.dsa.tail_k_ckpt = valloc(4ULL * 128ULL * 4ULL, 0).va;
-          L.dsa.tail_g_ckpt = valloc(4ULL * 128ULL * 4ULL, 0).va;
+          L.dsa.tail_k_ckpt  = valloc(4ULL * 128ULL * 4ULL, 0).va;
+          L.dsa.tail_g_ckpt  = valloc(4ULL * 128ULL * 4ULL, 0).va;
+          L.dsa.replay_idx_k = valloc(8ULL * 128ULL * 4ULL, 0).va;
+          L.dsa.replay_idx_g = valloc(8ULL * 128ULL * 4ULL, 0).va;
         }
       }
 
@@ -1231,9 +1276,10 @@ struct Glm53Engine {
       }
     }
 
-    // 5. Upload MTP Layer 45 + ALL 288 MTP routed experts onto B70 VRAM!
+    // 5. Upload MTP Layer 45 dense weights onto B70 VRAM (and optionally 288 MTP experts if !mtp_offload!)
     if (has_mtp) {
-      fprintf(stderr, "glm53: loading MTP Layer 45 + all 288 MTP experts onto B70...\n");
+      fprintf(stderr, "glm53: loading MTP Layer 45 dense onto B70 (%s)...\n",
+              mtp_offload ? "Zero-VRAM-Tax M4 Metal MoE offload!" : "all 288 MTP experts in B70 VRAM");
       mtp.enorm       = upload_as_bf16("mtp.enorm");
       mtp.hnorm       = upload_as_bf16("mtp.hnorm");
       mtp.input_ln    = upload_as_bf16("mtp.input_ln");
@@ -1267,16 +1313,18 @@ struct Glm53Engine {
       mtp.sh_up            = load_exl3("mtp.shared.up_proj",   H_DIM, FF_MOE, 5);
       mtp.sh_down          = load_exl3("mtp.shared.down_proj", FF_MOE, H_DIM, 5);
 
-      mtp.sc_pool = valloc((uint64_t)N_EXPERT * SC_BYTES_PER_EXP, 1).va;
-      mtp.tr_pool = valloc((uint64_t)N_EXPERT * TR_SLOT_BYTES, 1).va;
-      std::vector<uint16_t> mtp_sc(N_EXPERT * 18432ULL);
-      std::vector<uint8_t>  tr_tmp(TR_SLOT_BYTES);
-      for (int e = 0; e < N_EXPERT; ++e) {
-        read_expert_scales(N_MAIN_EXP + e, mtp_sc.data() + (size_t)e * 18432ULL);
-        read_expert_trellis(N_MAIN_EXP + e, tr_tmp.data(), false);
-        b70_h2d_fast(b70, mtp.tr_pool + (uint64_t)e * TR_SLOT_BYTES, tr_tmp.data(), TR_SLOT_BYTES);
+      if (!mtp_offload) {
+        mtp.sc_pool = valloc((uint64_t)N_EXPERT * SC_BYTES_PER_EXP, 1).va;
+        mtp.tr_pool = valloc((uint64_t)N_EXPERT * TR_SLOT_BYTES, 1).va;
+        std::vector<uint16_t> mtp_sc(N_EXPERT * 18432ULL);
+        std::vector<uint8_t>  tr_tmp(TR_SLOT_BYTES);
+        for (int e = 0; e < N_EXPERT; ++e) {
+          read_expert_scales(N_MAIN_EXP + e, mtp_sc.data() + (size_t)e * 18432ULL);
+          read_expert_trellis(N_MAIN_EXP + e, tr_tmp.data(), false);
+          b70_h2d_fast(b70, mtp.tr_pool + (uint64_t)e * TR_SLOT_BYTES, tr_tmp.data(), TR_SLOT_BYTES);
+        }
+        b70_h2d_fast(b70, mtp.sc_pool, mtp_sc.data(), mtp_sc.size() * 2);
       }
-      b70_h2d_fast(b70, mtp.sc_pool, mtp_sc.data(), mtp_sc.size() * 2);
     }
 
     // 6. Allocate B70 Decode + Sub-Chunk + Layer-Major Prefill Workspaces
@@ -1398,33 +1446,35 @@ struct Glm53Engine {
     b70_sc_pool = valloc((uint64_t)total_b70_slots * SC_BYTES_PER_EXP, 1).va;
     b70_tr_pool = valloc((uint64_t)total_b70_slots * TR_SLOT_BYTES, 1).va;
 
-    // 8. Load ALL 12,096 main expert scales into permanent 425.2 MiB host/Metal buffer (page-aligned mmap!)
+    // 8. Load ALL main (+ MTP when present!) expert scales into permanent host/Metal buffer (page-aligned mmap!)
     int nvme_thr = 16;
     if (const char *s = getenv("GLM53_NVME_THREADS")) nvme_thr = std::clamp(atoi(s), 1, 32);
     nvme_pool.init(nvme_thr);
-    host_scales_bytes = ((size_t)N_MAIN_EXP * SC_BYTES_PER_EXP + 16383ULL) & ~16383ULL;
+    const int n_sc_exp = (int)experts.size();
+    host_scales_bytes = ((size_t)n_sc_exp * SC_BYTES_PER_EXP + 16383ULL) & ~16383ULL;
     host_scales = (uint16_t *)mmap(nullptr, host_scales_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (host_scales == MAP_FAILED) { fprintf(stderr, "glm53: mmap host_scales failed!\n"); return false; }
     {
       double ts0 = now_ms();
       std::vector<NvmeReq> sreqs;
-      sreqs.reserve((size_t)N_MAIN_EXP * 6);
-      for (int gid = 0; gid < N_MAIN_EXP; ++gid) {
+      sreqs.reserve((size_t)n_sc_exp * 6);
+      for (int gid = 0; gid < n_sc_exp; ++gid) {
         const ExpertDesc &ed = experts[(size_t)gid];
         uint8_t *dst = (uint8_t *)host_scales + (size_t)gid * SC_BYTES_PER_EXP;
         for (int j = 0; j < 6; ++j)
           sreqs.push_back({pf_shard_fds[ed.sc_sid[j]], ed.sc_off[j], dst + SC_PART_OFF[j], (size_t)SC_PART_BYTES[j]});
       }
       nvme_pool.read_batch(sreqs);
-      fprintf(stderr, "glm53: loaded all 12,096 expert scales (425.2 MiB) in %.0f ms (nvme_thr=%d)\n", now_ms() - ts0, nvme_thr);
+      fprintf(stderr, "glm53: loaded all %d expert scales (%.1f MiB) in %.0f ms (nvme_thr=%d)\n",
+              n_sc_exp, host_scales_bytes / (1024.0 * 1024.0), now_ms() - ts0, nvme_thr);
     }
 
     // 9. Populate B70 elastic hot slots [N_STAGE_B70 .. total_b70_slots - 1] with top prior experts!
     exp_b70_slot.assign(N_MAIN_EXP, -1);
     b70_slot_gid.assign(total_b70_slots, -1);
     b70_slot_ref.assign(total_b70_slots, 0);
-    b70_core_end   = N_STAGE_B70 + (n_b70_experts * 10) / 100; // protect top-10% universal prior (~265 experts; S10D cold A/B winner!)
-    b70_clock_hand = b70_core_end;
+    b70_core_end   = N_STAGE_B70 + (n_b70_experts * 20) / 100; // Sprint 12F: protect top-20% universal prior (~460 experts)
+    b70_clock_hand = std::max(b70_core_end, b70_active_end - 1); // Start at COLDEST tail expert (#2303) and walk backward!
     router_tot_counts.assign(N_MAIN_EXP, 0);
     {
       double th0 = now_ms();
@@ -1443,7 +1493,11 @@ struct Glm53Engine {
           int bsl = N_STAGE_B70 + i0 + j;
           exp_b70_slot[(size_t)gid] = bsl;
           b70_slot_gid[(size_t)bsl] = gid;
-          b70_slot_ref[(size_t)bsl] = (bsl < b70_core_end) ? 3 : 1;
+          int rank = i0 + j;
+          uint8_t init_ref = (rank < (n_b70_experts * 35) / 100) ? 3u
+                           : (rank < (n_b70_experts * 65) / 100) ? 2u
+                           : (rank < (n_b70_experts * 85) / 100) ? 1u : 0u;
+          b70_slot_ref[(size_t)bsl] = init_ref;
           memcpy(b70_sc_host.data() + (size_t)(i0 + j) * 18432ULL,
                  host_scales + (size_t)gid * 18432ULL, SC_BYTES_PER_EXP);
           enqueue_expert_trellis_reqs(gid, wave_buf[buf_idx].data() + (size_t)j * TR_SLOT_BYTES, false, reqs);
@@ -1497,6 +1551,15 @@ struct Glm53Engine {
     nvme_ring = (uint8_t *)mmap(nullptr, nvme_ring_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (nvme_ring == MAP_FAILED) { fprintf(stderr, "glm53: mmap nvme_ring failed!\n"); return false; }
     if (exl3m_k3_register_extra(metal, nvme_ring, nvme_ring_bytes) != 0) return false;
+    if (exl3m_k3_bind_chunk(metal, 7, nvme_ring, nvme_ring_bytes) != 0) return false;
+    if (has_mtp && mtp_offload) {
+      mtp_arena_bytes = (size_t)mtp_ram_slots * TR_SLOT_BYTES;
+      mtp_arena = (uint8_t *)mmap(nullptr, mtp_arena_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+      if (mtp_arena == MAP_FAILED) { fprintf(stderr, "glm53: mmap mtp_arena failed!\n"); return false; }
+      if (exl3m_k3_bind_chunk(metal, 6, mtp_arena, mtp_arena_bytes) != 0) return false;
+      fprintf(stderr, "glm53: persistent MTP Metal LRU %d slots (%.2f GiB, chunk 6)\n",
+              mtp_ram_slots, mtp_arena_bytes / (1024.0 * 1024.0 * 1024.0));
+    }
 
     // Pre-warm RAM SLRU in REVERSE priority order (hottest RAM experts end up at MRU head!)
     {
@@ -1515,6 +1578,41 @@ struct Glm53Engine {
       fprintf(stderr, "glm53: pre-warmed %d RAM SLRU slots (%.2f GiB) in %.1f s (%s)\n",
               warm_n, warm_n * (double)TR_SLOT_BYTES / (1024.0*1024.0*1024.0),
               (now_ms() - tw0) / 1000.0, exl3m_k3_device_name(metal));
+      // Sprint 12D: Optional Tier-2.5 macOS UBC pre-warm (non-duplicated clean file-backed RAM!)
+      exp_in_ubc_tier.assign(N_MAIN_EXP, 0);
+      if (decode_cache && has_mtp && mtp_offload && mtp_ubc_warm) {
+        double tm0 = now_ms();
+        for (int i0 = 0; i0 < N_EXPERT; i0 += NVME_RING_SLOTS) {
+          int wn = std::min(NVME_RING_SLOTS, N_EXPERT - i0);
+          std::vector<NvmeReq> mreqs;
+          mreqs.reserve((size_t)wn * 3);
+          for (int j = 0; j < wn; ++j) {
+            enqueue_expert_trellis_reqs(N_MAIN_EXP + i0 + j, nvme_ring + (size_t)j * TR_SLOT_BYTES, true, mreqs);
+          }
+          nvme_pool.read_batch(mreqs);
+        }
+        fprintf(stderr, "glm53: pre-warmed 288 MTP experts (2.53 GiB) into UBC in %.1f s\n", (now_ms() - tm0) / 1000.0);
+      }
+      if (decode_cache && ubc_warm_n > 0) {
+        double tu0 = now_ms();
+        int u_start = n_b70_experts + warm_n;
+        int u_cnt = std::min(ubc_warm_n, std::max(0, N_MAIN_EXP - u_start));
+        // Reverse priority order so hottest Tier-2.5 experts sit at MRU head of macOS UBC!
+        for (int i0 = u_cnt; i0 > 0; i0 -= NVME_RING_SLOTS) {
+          int lo = std::max(0, i0 - NVME_RING_SLOTS);
+          int wn = i0 - lo;
+          std::vector<NvmeReq> ureqs;
+          ureqs.reserve((size_t)wn * 3);
+          for (int j = 0; j < wn; ++j) {
+            int gid = (int)prior[(size_t)(u_start + i0 - 1 - j)];
+            exp_in_ubc_tier[(size_t)gid] = 1;
+            enqueue_expert_trellis_reqs(gid, nvme_ring + (size_t)j * TR_SLOT_BYTES, true, ureqs);
+          }
+          nvme_pool.read_batch(ureqs);
+        }
+        fprintf(stderr, "glm53: pre-warmed %d Tier-2.5 UBC experts (%.2f GiB) in %.1f s\n",
+                u_cnt, u_cnt * (double)TR_SLOT_BYTES / (1024.0*1024.0*1024.0), (now_ms() - tu0) / 1000.0);
+      }
     }
 
     int amx_w = 8;
@@ -1525,9 +1623,9 @@ struct Glm53Engine {
     for (int s = 0; s < MAX_SLOTS; ++s) reset_slot(s, 0);
 
     b70_info(b70, &dss, &eus, &maxt, &v_used, &v_usable);
-    fprintf(stderr, "glm53: READY in %.1f s! B70=%.2f/%.2f GiB (%d hot + %d MTP), RAM=%d SLRU, T_grp=%d, max_ctx=%d\n",
+    fprintf(stderr, "glm53: READY in %.1f s! B70=%.2f/%.2f GiB (%d hot + %s), RAM=%d SLRU, T_grp=%d, max_ctx=%d\n",
             (now_ms() - t0) / 1000.0, v_used / (1024.0*1024.0*1024.0), v_usable / (1024.0*1024.0*1024.0),
-            n_b70_experts, has_mtp ? N_EXPERT : 0, n_ram_slots, pf_t_grp_max, max_ctx);
+            n_b70_experts, has_mtp ? (mtp_offload ? "MTP-M4" : "288 MTP-B70") : "0 MTP", n_ram_slots, pf_t_grp_max, max_ctx);
     return true;
   }
 
@@ -1936,7 +2034,8 @@ struct Glm53Engine {
                      int M, bool is_prefill, int pf_slot, int pf_pos_start, int pf_kv_base,
                      const int *slot_ids_h, const int *pos_ids_h, const int *kv_bases_h,
                      uint64_t slot_ids_va, uint64_t pos_ids_va,
-                     int (*on_split)(void *) = nullptr, void *split_ud = nullptr)
+                     int (*on_split)(void *) = nullptr, void *split_ud = nullptr,
+                     bool save_replay = false)
   {
     // Alias KDA + split-K buffers cleanly (KDA and DSA never run simultaneously; d_part0/1 are unused in step 5!)
     uint64_t q_full_f16  = d_qkv_raw;                          // [M, 64, 256] FP16 (32 MiB max)
@@ -1998,6 +2097,13 @@ struct Glm53Engine {
       uint64_t ast[6] = {d_dsa_idx_k, d_dsa_idx_g, tk_va, tg_va, (uint64_t)pf_pos_start, (uint64_t)M};
       b70_batch_dispatch(b70, k_kp_tail, 128 / 16, 1, 1, 16, 1, 1, ast, 6, 1);
     } else {
+      if (save_replay && D.replay_idx_k) {
+        uint64_t nk = ((uint64_t)M * 128ULL * 4ULL) / 16ULL;
+        uint64_t a1[3] = {d_dsa_idx_k, D.replay_idx_k, nk};
+        uint64_t a2[3] = {d_dsa_idx_g, D.replay_idx_g, nk};
+        b70_batch_dispatch(b70, k_copy, (uint32_t)((nk + 15) / 16), 1, 1, 16, 1, 1, a1, 3, 0);
+        b70_batch_dispatch(b70, k_copy, (uint32_t)((nk + 15) / 16), 1, 1, 16, 1, 1, a2, 3, 0);
+      }
       uint64_t aup[10] = {d_dsa_idx_k, d_dsa_idx_g, D.tail_k, D.tail_g, D.kpool_ape, D.k_pool,
                           slot_ids_va, pos_ids_va, (uint64_t)M, (uint64_t)(active_kv_stride / 4)};
       b70_batch_dispatch(b70, k_kp_upd, 1, 1, 1, 16, 1, 1, aup, 10, 1);
@@ -2383,7 +2489,7 @@ struct Glm53Engine {
     b70_active_end = lend_start;
     pf_lent_start  = lend_start;
     if (b70_clock_hand < b70_core_end || b70_clock_hand >= b70_active_end) {
-      b70_clock_hand = std::min(b70_core_end, b70_active_end);
+      b70_clock_hand = std::max(b70_core_end, b70_active_end - 1);
     }
 
     uint64_t base = b70_tr_pool + (uint64_t)lend_start * TR_SLOT_BYTES;
@@ -2577,8 +2683,8 @@ struct Glm53Engine {
     }
     b70_h2d_fast_nowait(b70, d_emb_in, emb_host.data(), emb_host.size() * 2);
 
-    // Check if all M rows target Slot 0 -> unlocks Pre-Recorded static Dense & KDA VRAM batches!
-    bool all_slot0 = (M <= 6);
+    // Check if all M rows target Slot 0 -> unlocks Pre-Recorded static Dense & KDA VRAM batches (M=1..8)!
+    bool all_slot0 = (M <= 8);
     for (int m = 0; m < M; ++m) if (slot_ids[m] != 0) all_slot0 = false;
     const int sr_i = save_replay ? 1 : 0;
 
@@ -2681,7 +2787,7 @@ struct Glm53Engine {
           int s0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
           b70_batch_begin_record(b70);
           uint64_t rsl = b70_batch_reserve_ind(b70, s0, (size_t)M * 4);
-          uint64_t yc_va = (M <= 4) ? b70_sram_va(1) : d_y_cold;
+          uint64_t yc_va = (M <= 8) ? b70_sram_va(1) : d_y_cold;
           uint64_t ap0[7] = {d_streams_f32, d_y_shared, yc_va, d_mhc_post, d_mhc_comb, (uint64_t)M, (uint64_t)hc_i};
           b70_batch_dispatch(b70, k_mhc_post_f32, (uint32_t)(M * 64), 1, 1, 16, 1, 1, ap0, 7, 1);
           uint64_t a1[4] = {d_streams_f32, L.hc_attn.fn_f16, d_mhc_part, (uint64_t)M};
@@ -2743,7 +2849,7 @@ struct Glm53Engine {
           emit_kda_attn(L, d_x_norm, d_y_tmp, M, false, (M == 1) ? slot_ids[0] : -1, sl_va, save_replay);
         } else {
           emit_dsa_attn(L.dsa, d_x_norm, d_y_tmp, M, false, 0, 0, 0,
-                        slot_ids, pos_ids, kv_bases, sl_va, ps_va);
+                        slot_ids, pos_ids, kv_bases, sl_va, ps_va, nullptr, nullptr, save_replay);
         }
         {
           uint64_t ap[7] = {d_streams_f32, d_y_tmp, d_y_tmp, d_mhc_post, d_mhc_comb, (uint64_t)M, 0ULL};
@@ -2837,23 +2943,35 @@ struct Glm53Engine {
         else { it->second.first = std::min(it->second.first, pk.row); it->second.second++; }
       }
       std::unordered_map<int, int> miss_gid_to_slot;
-      std::vector<std::pair<int, int>> miss_loads;   // (gid, ram_slot) needing real NVMe read
-      std::vector<std::pair<int, int>> pf_copies;    // (pf_ring_idx, ram_slot) instant 0.13 ms RAM memcpy!
+      std::vector<std::pair<int, int>> miss_loads;   // (gid, metal_slot) needing real NVMe read
+      std::vector<std::pair<int, int>> pf_copies;    // (pf_ring_idx, metal_slot) instant 0.13 ms RAM memcpy!
+      int next_spec_scr = PF_DEC_RING_SLOTS;         // nvme_ring[16..63] = 48 zero-pollution scratch slots (Metal chunk 7!)
+      auto slot_tr_ptr = [&](int msl) -> uint8_t * {
+        return (msl >= 7 * 256)
+            ? (nvme_ring + (size_t)(msl - 7 * 256) * TR_SLOT_BYTES)
+            : (lru.arena + (size_t)msl * TR_SLOT_BYTES);
+      };
       for (auto &pk : miss_picks) {
         auto it = miss_gid_to_slot.find(pk.gid);
         if (it == miss_gid_to_slot.end()) {
           auto mi = miss_info[pk.gid];
-          int prob_d = (M > 1 && mi.first >= 2 && mi.second == 1) ? 0 : -1;
-          bool hit = false;
-          int sl = lru.lookup_or_evict(pk.gid, hit, prot_slots, 0, prob_d);
-          prot_slots.push_back(sl);
+          int sl = -1;
+          if (spec_scratch && save_replay && M > 1 && mi.first >= 1 && mi.second == 1 && next_spec_scr < NVME_RING_SLOTS) {
+            // Sprint 12C: 1-off speculative draft miss -> chunk 7 scratch slot (ZERO RamLruK3 evictions!)
+            sl = 7 * 256 + next_spec_scr++;
+          } else {
+            int prob_d = (M > 1 && mi.first >= 2 && mi.second == 1) ? 0 : -1;
+            bool hit = false;
+            sl = lru.lookup_or_evict(pk.gid, hit, prot_slots, 0, prob_d);
+            prot_slots.push_back(sl);
+          }
           miss_gid_to_slot[pk.gid] = sl;
           pk.ram_sl = sl;
           int pfi = -1;
-          for (int i = 0; i < NVME_RING_SLOTS; ++i) if (pf_ring_gid[i] == pk.gid) { pfi = i; break; }
+          for (int i = 0; i < PF_DEC_RING_SLOTS; ++i) if (pf_ring_gid[i] == pk.gid) { pfi = i; break; }
           if (pfi >= 0) {
             pf_copies.push_back({pfi, sl});
-            pf_ring_gid[pfi] = -1; // consumed into RAM SLRU
+            pf_ring_gid[pfi] = -1; // consumed
             stats.pf_hits++;
           } else {
             miss_loads.push_back({pk.gid, sl});
@@ -2929,31 +3047,31 @@ struct Glm53Engine {
       // OVERLAP 3: Launch 16-thread F_NOCACHE=1 NVMe reads for unpredicted misses ASYNC!
       // When >= 4 misses, split into 2 waves so Metal computes wave A IN PARALLEL with NVMe reading wave B!
       double tn0 = now_ms();
-      const bool split_miss = (miss_loads.size() >= 4);
-      const size_t miss_mid = split_miss ? (miss_loads.size() / 2) : miss_loads.size();
+      const bool split_miss = ((int)miss_loads.size() >= split_miss_min);
+      const size_t miss_mid = split_miss ? std::min(miss_loads.size() - 1, (miss_loads.size() * 2 + 1) / 3) : miss_loads.size();
       std::vector<NvmeReq> miss_reqs_a, miss_reqs_b;
       if (!miss_loads.empty()) {
         miss_reqs_a.reserve(miss_mid * 3);
         for (size_t i = 0; i < miss_mid; ++i)
-          enqueue_expert_trellis_reqs(miss_loads[i].first, lru.arena + (size_t)miss_loads[i].second * TR_SLOT_BYTES, true, miss_reqs_a);
-        nvme_pool.start_async(miss_reqs_a);
+          enqueue_expert_trellis_reqs(miss_loads[i].first, slot_tr_ptr(miss_loads[i].second), true, miss_reqs_a);
+        nvme_pool.start_async(miss_reqs_a, dec_nvme_thr);
       }
 
-      // Copy prefetched hits from nvme_ring -> lru.arena (~0.13 ms each, overlapped with NVMe + Metal + B70!)
+      // Copy prefetched hits from nvme_ring -> destination slot (~0.13 ms each, overlapped with NVMe + Metal + B70!)
       for (const auto &pc : pf_copies) {
-        memcpy(lru.arena + (size_t)pc.second * TR_SLOT_BYTES,
+        memcpy(slot_tr_ptr(pc.second),
                nvme_ring + (size_t)pc.first * TR_SLOT_BYTES, TR_SLOT_BYTES);
       }
       pf_gids.clear();
 
       // OVERLAP 4: Hardware-Concurrent Dynamic Exclusive B70 CLOCK Promotion!
-      // With BCS0 (~600 MB/s, concurrent with CCS0 compute + Metal + NVMe!), stream 2..9 MiB of a hot RAM expert
-      // over idle USB4 while NVMe SSD is busy (even >=1 miss = 4.3 ms window -> 2 MiB; >=2 -> 4.5 MiB; >=4 -> full 9 MiB)!
+      // Sprint 12B (promo_sync_fix=1): NEVER block between Wave A and Wave B NVMe launch or stall fast UBC-hit layers!
       int evict_ram_gid_after_metal = -1;
+      bool promo_bcs_pending = false;
       const size_t min_promo_misses = 2ULL;
-      if (dyn_promo && n_b70_experts > 0 && miss_loads.size() >= min_promo_misses) {
+      auto run_dyn_promo = [&](bool allow_nowait_bcs) {
+        if (!dyn_promo || n_b70_experts <= 0 || miss_loads.size() < min_promo_misses || (M >= 3 && !save_replay)) return;
         if (promo.gid < 0) {
-          // Pick hottest RAM-hit expert from this layer (threshold >= 1 if empty elastic B70 slot, else >= promo_min_hits!)
           int empty_bsl = -1;
           for (int s = N_STAGE_B70; s < b70_active_end; ++s) {
             if (b70_slot_gid[(size_t)s] < 0) { empty_bsl = s; break; }
@@ -2969,13 +3087,11 @@ struct Glm53Engine {
           if (best_gid >= 0) {
             int target_bsl = empty_bsl;
             if (target_bsl < 0 && b70_active_end > b70_core_end) {
-              // Run 2-bit CLOCK hand ONLY across adaptive elastic tail [b70_core_end .. b70_active_end - 1]!
-              // Protects the top-10% universal prior core from ever being evicted by single-prompt bursts!
               int span = b70_active_end - b70_core_end;
-              if (b70_clock_hand < b70_core_end || b70_clock_hand >= b70_active_end) b70_clock_hand = b70_core_end;
+              if (b70_clock_hand < b70_core_end || b70_clock_hand >= b70_active_end) b70_clock_hand = b70_active_end - 1;
               for (int step = 0; step < span * 4 && target_bsl < 0; ++step) {
                 int s = b70_clock_hand;
-                b70_clock_hand = (s + 1 < b70_active_end) ? (s + 1) : b70_core_end;
+                b70_clock_hand = (s > b70_core_end) ? (s - 1) : (b70_active_end - 1);
                 bool in_use = false;
                 for (const auto &bp : b70_picks) if (bp.b70_sl == s) { in_use = true; break; }
                 if (in_use) continue;
@@ -3010,9 +3126,9 @@ struct Glm53Engine {
                                b70_tr_pool + (uint64_t)promo.b70_slot * TR_SLOT_BYTES + promo.bytes_sent,
                                lru.arena   + (size_t)promo.ram_slot   * TR_SLOT_BYTES + promo.bytes_sent,
                                chunk, 0u, 1, nullptr);
-            b70_bcs_wait(b70, 15.0);
+            if (allow_nowait_bcs) promo_bcs_pending = true;
+            else                  b70_bcs_wait(b70, 15.0);
           } else {
-            // Sync b70_h2d_fast drains SRAM_VA_0/1 cleanly while NVMe SSD is already busy -> keeps SRAM_VA_1 race-free!
             b70_h2d_fast(b70,
                          b70_tr_pool + (uint64_t)promo.b70_slot * TR_SLOT_BYTES + promo.bytes_sent,
                          lru.arena   + (size_t)promo.ram_slot   * TR_SLOT_BYTES + promo.bytes_sent,
@@ -3028,15 +3144,19 @@ struct Glm53Engine {
             stats.b70_promos++;
           }
         }
-      }
+      };
+
+      if (!promo_sync_fix) run_dyn_promo(false);
+      else if (!split_miss) run_dyn_promo(true); // Sprint 12F: overlap non-blocking BCS0 DMA directly inside full-QD NVMe batch!
 
       // Wait for wave A NVMe misses; if split_miss, IMMEDIATELY start wave B NVMe || wave A Metal!
       if (!miss_loads.empty()) nvme_pool.wait_async();
+      double t_wa_ms = now_ms() - tn0;
       if (split_miss) {
         miss_reqs_b.reserve((miss_loads.size() - miss_mid) * 3);
         for (size_t i = miss_mid; i < miss_loads.size(); ++i)
-          enqueue_expert_trellis_reqs(miss_loads[i].first, lru.arena + (size_t)miss_loads[i].second * TR_SLOT_BYTES, true, miss_reqs_b);
-        nvme_pool.start_async(miss_reqs_b);
+          enqueue_expert_trellis_reqs(miss_loads[i].first, slot_tr_ptr(miss_loads[i].second), true, miss_reqs_b);
+        nvme_pool.start_async(miss_reqs_b, dec_nvme_thr);
       }
 
       // Finish Metal RAM-hits
@@ -3046,7 +3166,6 @@ struct Glm53Engine {
         exl3m_k3_wait(metal, y_cold_h.data(), &gms);
         stats.ms_metal_gpu += gms;
       }
-      if (evict_ram_gid_after_metal >= 0) lru.evict_gid(evict_ram_gid_after_metal);
 
       if (split_miss) {
         // Partition miss_picks into wave A (ready now!) and wave B (still reading on NVMe!)
@@ -3067,10 +3186,12 @@ struct Glm53Engine {
         }
         bool a_sub = !sl_a.empty();
         if (a_sub) exl3m_k3_submit_async(metal, x_host.data(), M, (int)sl_a.size(), sl_a.data(), ex_a.data(), rw_a.data(), ws_a.data());
+        // Sprint 12B: Run dyn_promo ONLY while Wave B NVMe || Wave A Metal are BOTH running, AND only if Wave A hit real SSD (>=2.5 ms)!
+        if (promo_sync_fix && t_wa_ms >= 2.5) run_dyn_promo(true);
         nvme_pool.wait_async();
         stats.ms_nvme += now_ms() - tn0;
 
-        // OVERLAP 5: Launch surgical Layer-Ahead Router Prefetch into 32-slot circular nvme_ring victim cache!
+        // OVERLAP 5: Launch surgical Layer-Ahead Router Prefetch into 16-slot decode pf_ring!
         if (has_next_pf && pf_ahead_max > 0) {
           const int next_base_gid = (L.moe_idx + 1) * N_EXPERT;
           const int pf_lim = (pf_scale_m && M >= 3 && pf_ahead_max == 1) ? 2 : pf_ahead_max;
@@ -3085,10 +3206,10 @@ struct Glm53Engine {
               int ngid = next_base_gid + ne;
               if (exp_b70_slot[(size_t)ngid] >= 0 || lru.contains(ngid) >= 0) continue;
               bool dup = false;
-              for (int i = 0; i < NVME_RING_SLOTS; ++i) if (pf_ring_gid[i] == ngid) { dup = true; break; }
+              for (int i = 0; i < PF_DEC_RING_SLOTS; ++i) if (pf_ring_gid[i] == ngid) { dup = true; break; }
               if (dup) continue;
               int ring_idx = pf_ring_head;
-              pf_ring_head = (pf_ring_head + 1) % NVME_RING_SLOTS;
+              pf_ring_head = (pf_ring_head + 1) % PF_DEC_RING_SLOTS;
               pf_ring_gid[ring_idx] = ngid;
               enqueue_expert_trellis_reqs(ngid, nvme_ring + (size_t)ring_idx * TR_SLOT_BYTES, true, pf_reqs);
               issued++;
@@ -3113,7 +3234,7 @@ struct Glm53Engine {
       } else {
         if (!miss_loads.empty()) stats.ms_nvme += now_ms() - tn0;
 
-        // OVERLAP 5: Launch surgical Layer-Ahead Router Prefetch into 32-slot circular nvme_ring victim cache!
+        // OVERLAP 5: Launch surgical Layer-Ahead Router Prefetch into 16-slot decode pf_ring!
         if (has_next_pf && pf_ahead_max > 0) {
           const int next_base_gid = (L.moe_idx + 1) * N_EXPERT;
           const int pf_lim = (pf_scale_m && M >= 3 && pf_ahead_max == 1) ? 2 : pf_ahead_max;
@@ -3128,10 +3249,10 @@ struct Glm53Engine {
               int ngid = next_base_gid + ne;
               if (exp_b70_slot[(size_t)ngid] >= 0 || lru.contains(ngid) >= 0) continue;
               bool dup = false;
-              for (int i = 0; i < NVME_RING_SLOTS; ++i) if (pf_ring_gid[i] == ngid) { dup = true; break; }
+              for (int i = 0; i < PF_DEC_RING_SLOTS; ++i) if (pf_ring_gid[i] == ngid) { dup = true; break; }
               if (dup) continue;
               int ring_idx = pf_ring_head;
-              pf_ring_head = (pf_ring_head + 1) % NVME_RING_SLOTS;
+              pf_ring_head = (pf_ring_head + 1) % PF_DEC_RING_SLOTS;
               pf_ring_gid[ring_idx] = ngid;
               enqueue_expert_trellis_reqs(ngid, nvme_ring + (size_t)ring_idx * TR_SLOT_BYTES, true, pf_reqs);
               issued++;
@@ -3147,20 +3268,22 @@ struct Glm53Engine {
             rws.push_back((uint32_t)pk.row);    ws.push_back(pk.w);
           }
           double gms = 0.0;
-          exl3m_k3_run(metal, x_host.data(), M, (int)miss_picks.size(),
-                       sls.data(), exs.data(), rws.data(), ws.data(), y_miss_h.data(), &gms);
+          exl3m_k3_submit_async(metal, x_host.data(), M, (int)miss_picks.size(), sls.data(), exs.data(), rws.data(), ws.data());
+          exl3m_k3_wait(metal, y_miss_h.data(), &gms);
           stats.ms_metal_gpu += gms;
           for (size_t i = 0; i < (size_t)M * H_DIM; ++i) y_cold_h[i] += y_miss_h[i];
         }
       }
       stats.ms_metal += now_ms() - tm0;
+      if (promo_bcs_pending) { b70_bcs_wait(b70, 15.0); promo_bcs_pending = false; }
+      if (evict_ram_gid_after_metal >= 0) lru.evict_gid(evict_ram_gid_after_metal);
 
-      // Upload y_cold: direct 0.07 ms SRAM_VA_1 write when next layer is pre-recorded KDA (M<=4, zero copy_u4!),
+      // Upload y_cold: direct 0.07 ms SRAM_VA_1 write when next layer is pre-recorded KDA (M<=8, 128 KiB <= 256 KiB SRAM!),
       // else b70_h2d_fast_nowait to VRAM d_y_cold (for dynamic DSA layers & final layer)!
       bool has_cold = (!ram_picks.empty() || !miss_picks.empty());
       if (has_cold) {
         double tu1 = now_ms();
-        bool next_is_rec_kda = (all_slot0 && use_rec_kda && M <= 4 && (l + 1 < N_LAYERS) && !layers[l + 1].is_dsa);
+        bool next_is_rec_kda = (all_slot0 && use_rec_kda && M <= 8 && (l + 1 < N_LAYERS) && !layers[l + 1].is_dsa);
         if (next_is_rec_kda) {
           b70_sram_write(b70, 16, y_cold_h.data(), (size_t)M * H_DIM * 4);
         } else {
@@ -3647,12 +3770,12 @@ struct Glm53Engine {
           for (int k = 0; k < nb; ++k) {
             int gid = base_gid + wb[(size_t)k];
             uint8_t *dst = nvme_ring + (size_t)(half_idx * HALF + k) * TR_SLOT_BYTES;
-            enqueue_expert_trellis_reqs(gid, dst, pf_use_cached_fd, reqs);
+            enqueue_expert_trellis_reqs(gid, dst, pf_use_cached_fd || (decode_cache && exp_in_ubc_tier[(size_t)gid]), reqs);
           }
           for (int j = 0; j < nm; ++j) {
             int gid = base_gid + wm[(size_t)j];
             uint8_t *dst = nvme_ring + (size_t)(half_idx * HALF + nb + j) * TR_SLOT_BYTES;
-            enqueue_expert_trellis_reqs(gid, dst, pf_use_cached_fd, reqs);
+            enqueue_expert_trellis_reqs(gid, dst, pf_use_cached_fd || (decode_cache && exp_in_ubc_tier[(size_t)gid]), reqs);
           }
           double tn0 = now_ms();
           nvme_pool.read_batch(reqs);
@@ -4381,7 +4504,7 @@ struct Glm53Engine {
       // Wait: MTP at position p takes (emb(token[p+1]), prev_h(pos p)) -> predicts token[p+2]!
       // Note: at p=0..n_toks-2 we have BOTH token[p+1] and prev_h[p] in pf_streams_bf16!
       // Running MTP prefill over T tokens takes only ~0.04 s (for 4K) to ~0.9 s (for 93K) since ALL 288 MTP experts are in B70 VRAM!
-      if (has_mtp && slot == 0 && !keep_final_streams && T > 1) {
+      if (has_mtp && mtp_k > 0 && slot == 0 && !keep_final_streams && T > 1) {
         int m_cnt = is_last_grp ? (T - 1) : T; // need token[done + i + 1]
         prefill_mtp_kv_from_streams(token_ids + done + 1, pos0, m_cnt);
         slots[0].mtp_pos = pos0 + m_cnt;
@@ -4402,9 +4525,37 @@ struct Glm53Engine {
   }
 
   // Prefill MTP Layer 45 DSA KV cache & k_pool from `pf_streams_bf16[0..m_cnt-1]` + `next_toks[0..m_cnt-1]`!
-  // Only needs eh_proj -> input_ln -> DSA kv_a/wk/kpool (NO MTP attention or MoE needed during prefill — saves 85% time!!).
+  // Sprint 12G: Dequantize eh_proj (64 MiB) & kv_a (4 MiB) to Pre-VNNI FP16 ONCE in d_qkv_raw,
+  // and pipeline 600 MB/s BCS0 H2D embeddings into ping-pong d_qkv_conv with async CCS0 (~4.5x faster at 93.4K!).
   void prefill_mtp_kv_from_streams(const int *next_toks, int pos0, int m_cnt) {
+    double t_mp0 = now_ms();
+    const bool use_bcs = (b70_has_bcs(b70) != 0 && m_cnt >= 256);
+    const bool eh_predeq = (m_cnt >= 256 && use_vnni_gemm && e_gemm_vnni &&
+                            (mtp.eh_proj.bits >= 3 && mtp.eh_proj.bits <= 5) && e_deq_vnni[mtp.eh_proj.bits]);
+    const bool kv_predeq = (m_cnt >= 256 && use_vnni_gemm && e_gemm_vnni &&
+                            (mtp.dsa.kv_a.bits >= 3 && mtp.dsa.kv_a.bits <= 5) && e_deq_vnni[mtp.dsa.kv_a.bits]);
+    const uint64_t w_eh_va = d_qkv_raw;                    // 8192*4096*2 = 64 MiB
+    const uint64_t w_kv_va = d_qkv_raw + (64ULL << 20);    // 4096*512*2  =  4 MiB (total 68 MiB <= 96 MiB!)
+    if (eh_predeq || kv_predeq) {
+      b70_batch_begin(b70);
+      if (eh_predeq) {
+        int K = mtp.eh_proj.K_dim, N = mtp.eh_proj.N_dim, b = mtp.eh_proj.bits;
+        int tk_blks = ((K / 16) + 3) / 4;
+        uint64_t adq[6] = {mtp.eh_proj.trellis, w_eh_va, (uint64_t)K, (uint64_t)N, 0ULL, (uint64_t)(N / 16)};
+        b70_batch_dispatch(b70, e_deq_vnni[b], (uint32_t)((N / 16) * tk_blks), 1, 1, 1, 1, 1, adq, 6, 1);
+      }
+      if (kv_predeq) {
+        int K = mtp.dsa.kv_a.K_dim, N = mtp.dsa.kv_a.N_dim, b = mtp.dsa.kv_a.bits;
+        int tk_blks = ((K / 16) + 3) / 4;
+        uint64_t adq[6] = {mtp.dsa.kv_a.trellis, w_kv_va, (uint64_t)K, (uint64_t)N, 0ULL, (uint64_t)(N / 16)};
+        b70_batch_dispatch(b70, e_deq_vnni[b], (uint32_t)((N / 16) * tk_blks), 1, 1, 1, 1, 1, adq, 6, 1);
+      }
+      b70_batch_submit_async(b70);
+    }
+    const uint64_t emb_va[2] = {d_qkv_conv, d_qkv_conv + (16ULL << 20)};
+    uint32_t ccs_done_seq[2] = {0u, 0u};
     std::vector<uint16_t> emb_c((size_t)C_CHUNK * H_DIM);
+    int pb = 0;
     for (int c0 = 0; c0 < m_cnt; c0 += C_CHUNK) {
       int C = std::min(C_CHUNK, m_cnt - c0);
       for (int i = 0; i < C; ++i) {
@@ -4412,11 +4563,18 @@ struct Glm53Engine {
         read_file_exact(emb_fd, emb_c.data() + (size_t)i * H_DIM,
                         H_DIM * 2ULL, emb_loc.offset + (uint64_t)tid * H_DIM * 2ULL);
       }
-      b70_h2d_fast_nowait(b70, d_emb_in, emb_c.data(), (size_t)C * H_DIM * 2ULL);
+      uint64_t cur_emb = use_bcs ? emb_va[pb] : d_emb_in;
+      uint32_t bcs_seq = 0u;
+      if (use_bcs) {
+        b70_bcs_h2d_nowait(b70, cur_emb, emb_c.data(), (size_t)C * H_DIM * 2ULL, ccs_done_seq[pb], 1, &bcs_seq);
+      } else {
+        b70_h2d_fast_nowait(b70, cur_emb, emb_c.data(), (size_t)C * H_DIM * 2ULL);
+      }
       std::vector<int> p_seq((size_t)C), s_zero((size_t)C, 0);
       for (int i = 0; i < C; ++i) p_seq[(size_t)i] = pos0 + c0 + i;
 
       b70_batch_begin(b70);
+      if (use_bcs && bcs_seq != 0u) b70_batch_wait_bcs(b70, bcs_seq);
       uint64_t p_va = b70_batch_reserve_ind(b70, p_seq.data(),  (size_t)C * 4);
       uint64_t s_va = b70_batch_reserve_ind(b70, s_zero.data(), (size_t)C * 4);
       // Contract pf_streams_bf16[c0..c0+C] -> d_y_tmp (FP32 prev_h)
@@ -4428,17 +4586,41 @@ struct Glm53Engine {
       // mtp_eh_norm_cat -> d_kda_of16 ([C, 8192] FP16!)
       {
         uint64_t swap_flag = (mtp_mode & 1) ? 1ULL : 0ULL;
-        uint64_t aeh[7] = {d_emb_in, d_y_tmp, mtp.enorm, mtp.hnorm, d_kda_of16, (uint64_t)C, swap_flag};
+        uint64_t aeh[7] = {cur_emb, d_y_tmp, mtp.enorm, mtp.hnorm, d_kda_of16, (uint64_t)C, swap_flag};
         b70_batch_dispatch(b70, k_mtp_eh, (uint32_t)C, 1, 1, 16, 1, 1, aeh, 7, 1);
       }
-      // eh_proj [8192 -> 4096] K=3 -> d_y_tmp -> input_ln -> d_x_norm
-      emit_exl3(d_kda_of16, mtp.eh_proj, d_y_tmp, false, C);
+      // eh_proj [8192 -> 4096] -> d_y_tmp -> input_ln -> d_x_norm
+      if (eh_predeq && C >= 32) {
+        int K = mtp.eh_proj.K_dim, N = mtp.eh_proj.N_dim;
+        int Mp = ((C + 31) / 32) * 32;
+        uint64_t ah[6] = {d_kda_of16, mtp.eh_proj.suh, d_xh_blk, (uint64_t)C, (uint64_t)K, (uint64_t)Mp};
+        b70_batch_dispatch(b70, e_had, (uint32_t)(Mp * (K / 128)), 1, 1, 1, 1, 1, ah, 6, 1);
+        uint64_t agm[9] = {d_xh_blk, w_eh_va, d_part0, (uint64_t)C, (uint64_t)K, (uint64_t)N,
+                           (uint64_t)Mp, 0ULL, (uint64_t)(N / 16)};
+        b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((N / 32) * (Mp / 32)), 1, 1, 1, 1, 1, agm, 9, 1);
+        uint64_t ar[6] = {d_part0, mtp.eh_proj.svh, d_y_tmp, (uint64_t)C, (uint64_t)N, 1ULL};
+        b70_batch_dispatch(b70, e_red, (uint32_t)(C * (N / 128)), 1, 1, 1, 1, 1, ar, 6, 1);
+      } else {
+        emit_exl3(d_kda_of16, mtp.eh_proj, d_y_tmp, false, C, 0, 0, eh_predeq ? 0 : d_qkv_raw, eh_predeq ? 0 : (96ULL << 20));
+      }
       {
         uint64_t an[6] = {d_y_tmp, mtp.input_ln, d_x_norm, (uint64_t)C, (uint64_t)H_DIM, f32_u64(1e-5f)};
         b70_batch_dispatch(b70, k_rmsnorm, (uint32_t)C, 1, 1, 16, 1, 1, an, 6, 1);
       }
       // MTP DSA KV store + KPool compress!
-      emit_exl3(d_x_norm, mtp.dsa.kv_a, d_dsa_kv_raw, false, C);
+      if (kv_predeq && C >= 32) {
+        int K = mtp.dsa.kv_a.K_dim, N = mtp.dsa.kv_a.N_dim;
+        int Mp = ((C + 31) / 32) * 32;
+        uint64_t ah[6] = {d_x_norm, mtp.dsa.kv_a.suh, d_xh_blk, (uint64_t)C, (uint64_t)K, (uint64_t)Mp};
+        b70_batch_dispatch(b70, e_had, (uint32_t)(Mp * (K / 128)), 1, 1, 1, 1, 1, ah, 6, 1);
+        uint64_t agm[9] = {d_xh_blk, w_kv_va, d_part0, (uint64_t)C, (uint64_t)K, (uint64_t)N,
+                           (uint64_t)Mp, 0ULL, (uint64_t)(N / 16)};
+        b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((N / 32) * (Mp / 32)), 1, 1, 1, 1, 1, agm, 9, 1);
+        uint64_t ar[6] = {d_part0, mtp.dsa.kv_a.svh, d_dsa_kv_raw, (uint64_t)C, (uint64_t)N, 1ULL};
+        b70_batch_dispatch(b70, e_red, (uint32_t)(C * (N / 128)), 1, 1, 1, 1, 1, ar, 6, 1);
+      } else {
+        emit_exl3(d_x_norm, mtp.dsa.kv_a, d_dsa_kv_raw, false, C);
+      }
       {
         uint64_t akv[8] = {d_dsa_kv_raw, mtp.dsa.kv_a_ln, mtp.dsa.kv_cache, mtp.dsa.kv_sc, s_va, p_va, (uint64_t)C, (uint64_t)max_ctx};
         b70_batch_dispatch(b70, k_mla_kv_q8, (uint32_t)C, 1, 1, 16, 1, 1, akv, 8, 1);
@@ -4457,7 +4639,18 @@ struct Glm53Engine {
       }
       uint64_t ast[6] = {d_dsa_idx_k, d_dsa_idx_g, mtp.dsa.tail_k, mtp.dsa.tail_g, (uint64_t)(pos0 + c0), (uint64_t)C};
       b70_batch_dispatch(b70, k_kp_tail, 128 / 16, 1, 1, 16, 1, 1, ast, 6, 1);
-      b70_batch_submit(b70, 30.0);
+      if (use_bcs) {
+        b70_batch_submit_async(b70);
+        ccs_done_seq[pb] = b70_ccs_seq(b70);
+        pb ^= 1;
+      } else {
+        b70_batch_submit(b70, 30.0);
+      }
+    }
+    if (use_bcs) b70_batch_wait(b70, 30.0);
+    if (m_cnt >= 1024) {
+      fprintf(stderr, "glm53: mtp_pf T=%d in %.2f s (predeq=%d/%d bcs=%d)\n",
+              m_cnt, (now_ms() - t_mp0) / 1000.0, eh_predeq ? 1 : 0, kv_predeq ? 1 : 0, use_bcs ? 1 : 0);
     }
   }
 
@@ -4495,34 +4688,112 @@ struct Glm53Engine {
       b70_batch_dispatch(b70, k_add_rms, 1, 1, 1, 16, 1, 1, aar, 7, 1);
     }
 
-    // 3. MTP Router + Shared Expert (ALL 288 MTP routed experts are in B70 VRAM!)
+    // 3. MTP Router + Shared Expert (+ 8 Routed Experts on M4 Metal if mtp_offload else B70 VRAM!)
     emit_f16_gemm(mtp.router_w, d_x_norm, d_rt_logits, 1, H_DIM, N_EXPERT, 0, 0, 1.0f, 1);
     {
       uint64_t art[5] = {d_rt_logits, mtp.router_b, d_rt_top_id, d_rt_top_w, 1ULL};
       b70_batch_dispatch(b70, k_router, 1, 1, 1, 16, 1, 1, art, 5, 1);
     }
-    emit_exl3_swiglu_mlp(d_x_norm, mtp.sh_gate, mtp.sh_up, mtp.sh_down, d_y_shared, 1);
 
-    // 4. All 8 routed experts execute on B70 immediately! (d_rt_top_id IS the exact MTP slot 0..287!)
-    {
-      int ng = TOPK, Pgu = 8, Pd = 4;
-      uint64_t a1[5] = {d_x_norm, mtp.sc_pool, d_rt_top_id, d_moe_xh_gu, (uint64_t)ng};
-      b70_batch_dispatch(b70, k_m1_had, (uint32_t)(ng * 2 * 32), 1, 1, 16, 1, 1, a1, 5, 1);
-      uint64_t a2[6] = {d_moe_xh_gu, mtp.tr_pool, d_rt_top_id, d_moe_part_gu, (uint64_t)ng, (uint64_t)Pgu};
-      b70_batch_dispatch(b70, e_moe_gu1, (uint32_t)(32 * 2 * ng * Pgu), 1, 1, 1, 1, 1, a2, 6, 1);
-      uint64_t a3[6] = {d_moe_part_gu, mtp.sc_pool, d_rt_top_id, d_moe_xh_d, (uint64_t)ng, (uint64_t)Pgu};
-      b70_batch_dispatch(b70, k_m1_sw, (uint32_t)(ng * 16), 1, 1, 16, 1, 1, a3, 6, 1);
-      uint64_t a4[6] = {d_moe_xh_d, mtp.tr_pool, d_rt_top_id, d_moe_part_d, (uint64_t)ng, (uint64_t)Pd};
-      b70_batch_dispatch(b70, e_moe_dn1, (uint32_t)(64 * ng * Pd), 1, 1, 1, 1, 1, a4, 6, 1);
-      uint64_t a5[8] = {d_moe_part_d, mtp.sc_pool, d_rt_top_id, d_rt_top_w, d_y_shared, d_y_tmp, (uint64_t)ng, (uint64_t)Pd};
-      b70_batch_dispatch(b70, k_m1_comb, 32, 1, 1, 16, 1, 1, a5, 8, 1);
-    }
+    if (mtp_offload) {
+      // Sprint 12B Zero-VRAM-Tax MTP: D2H top_id/top_w/x_norm (8.2 KiB) -> overlap B70 shared || M4 Metal 8 MTP experts!
+      uint64_t apk[7] = {d_rt_top_id, d_rt_top_w, d_rt_next_id, d_x_norm, b70_sram_va(0), 1ULL, 0ULL};
+      b70_batch_dispatch(b70, k_pack_a, (518u + 15u) / 16u, 1, 1, 16, 1, 1, apk, 7, 1);
+      uint8_t pack_buf[8288];
+      if (b70_batch_submit_and_d2h(b70, pack_buf, sizeof(pack_buf), 15.0) < 0) return -1;
 
-    // 5. Residual add + shared_head.norm -> update d_mtp_prev_h[0] & run shared lm_head + Top-32!
-    {
-      uint64_t wf32 = (mtp_mode & 4) ? 2ULL : 1ULL;
-      uint64_t aar[7] = {d_mtp_res, d_y_tmp, mtp.shared_norm, d_h_final_f16, d_mtp_prev_h, 1ULL, wf32};
-      b70_batch_dispatch(b70, k_add_rms, 1, 1, 1, 16, 1, 1, aar, 7, 1);
+      // Launch MTP shared expert ASYNC on B70 while M4 CPU+Metal computes the 8 routed MTP experts!
+      b70_batch_begin(b70);
+      emit_exl3_swiglu_mlp(d_x_norm, mtp.sh_gate, mtp.sh_up, mtp.sh_down, d_y_shared, 1);
+      if (b70_batch_submit_async(b70) != 0) return -1;
+
+      int32_t top_id_h[TOPK];
+      float   top_w_h[TOPK];
+      uint16_t x_host[H_DIM];
+      memcpy(top_id_h, pack_buf, TOPK * 4);
+      memcpy(top_w_h,  pack_buf + TOPK * 4, TOPK * 4);
+      memcpy(x_host,   pack_buf + TOPK * 12, H_DIM * 2);
+
+      // Resolve 8 MTP experts against persistent mtp_arena LRU (chunk 6 -> NEVER wiped by prefill, ~2.5 ms/draft!)
+      int rslots[TOPK];
+      std::vector<uint8_t> used_slot((size_t)mtp_ram_slots, 0);
+      for (int k = 0; k < TOPK; ++k) {
+        int e = top_id_h[k];
+        int found = -1;
+        for (int s = 0; s < mtp_ram_slots; ++s) {
+          if (mtp_ring_eid[(size_t)s] == e) { found = s; break; }
+        }
+        rslots[k] = found;
+        if (found >= 0) {
+          used_slot[(size_t)found] = 1;
+          mtp_ring_age[(size_t)found] = ++mtp_ring_tick;
+        }
+      }
+      std::vector<NvmeReq> mreqs;
+      for (int k = 0; k < TOPK; ++k) {
+        if (rslots[k] >= 0) continue;
+        int e = top_id_h[k];
+        int victim = -1;
+        uint64_t best_age = UINT64_MAX;
+        for (int s = 0; s < mtp_ram_slots; ++s) {
+          if (used_slot[(size_t)s]) continue;
+          if (mtp_ring_eid[(size_t)s] < 0) { victim = s; break; }
+          if (mtp_ring_age[(size_t)s] < best_age) { best_age = mtp_ring_age[(size_t)s]; victim = s; }
+        }
+        used_slot[(size_t)victim] = 1;
+        mtp_ring_eid[(size_t)victim] = e;
+        mtp_ring_age[(size_t)victim] = ++mtp_ring_tick;
+        rslots[k] = victim;
+        enqueue_expert_trellis_reqs(N_MAIN_EXP + e,
+                                    mtp_arena + (size_t)victim * TR_SLOT_BYTES,
+                                    true, mreqs);
+      }
+      if (!mreqs.empty()) nvme_pool.read_batch(mreqs);
+
+      uint32_t sls[TOPK], exs[TOPK], rws[TOPK];
+      for (int k = 0; k < TOPK; ++k) {
+        sls[k] = 6u * 256u + (uint32_t)rslots[k];
+        exs[k] = (uint32_t)(N_MAIN_EXP + top_id_h[k]);
+        rws[k] = 0u;
+      }
+      float y_cold_h[H_DIM];
+      double gms = 0.0;
+      exl3m_k3_run(metal, x_host, 1, TOPK, sls, exs, rws, top_w_h, y_cold_h, &gms);
+      b70_h2d_fast_nowait(b70, d_y_cold, y_cold_h, H_DIM * 4ULL);
+
+      // Batch 2 on B70: d_mtp_res += d_y_shared; d_mtp_res += d_y_cold + shared_norm -> lm_head + Top-32!
+      b70_batch_begin(b70);
+      {
+        uint64_t aar0[7] = {d_mtp_res, d_y_shared, mtp.shared_norm, d_h_final_f16, d_mtp_prev_h, 1ULL, 0ULL};
+        b70_batch_dispatch(b70, k_add_rms, 1, 1, 1, 16, 1, 1, aar0, 7, 1);
+        uint64_t wf32 = (mtp_mode & 4) ? 2ULL : 1ULL;
+        uint64_t aar1[7] = {d_mtp_res, d_y_cold, mtp.shared_norm, d_h_final_f16, d_mtp_prev_h, 1ULL, wf32};
+        b70_batch_dispatch(b70, k_add_rms, 1, 1, 1, 16, 1, 1, aar1, 7, 1);
+      }
+    } else {
+      emit_exl3_swiglu_mlp(d_x_norm, mtp.sh_gate, mtp.sh_up, mtp.sh_down, d_y_shared, 1);
+
+      // 4. All 8 routed experts execute on B70 immediately! (d_rt_top_id IS the exact MTP slot 0..287!)
+      {
+        int ng = TOPK, Pgu = 8, Pd = 4;
+        uint64_t a1[5] = {d_x_norm, mtp.sc_pool, d_rt_top_id, d_moe_xh_gu, (uint64_t)ng};
+        b70_batch_dispatch(b70, k_m1_had, (uint32_t)(ng * 2 * 32), 1, 1, 16, 1, 1, a1, 5, 1);
+        uint64_t a2[6] = {d_moe_xh_gu, mtp.tr_pool, d_rt_top_id, d_moe_part_gu, (uint64_t)ng, (uint64_t)Pgu};
+        b70_batch_dispatch(b70, e_moe_gu1, (uint32_t)(32 * 2 * ng * Pgu), 1, 1, 1, 1, 1, a2, 6, 1);
+        uint64_t a3[6] = {d_moe_part_gu, mtp.sc_pool, d_rt_top_id, d_moe_xh_d, (uint64_t)ng, (uint64_t)Pgu};
+        b70_batch_dispatch(b70, k_m1_sw, (uint32_t)(ng * 16), 1, 1, 16, 1, 1, a3, 6, 1);
+        uint64_t a4[6] = {d_moe_xh_d, mtp.tr_pool, d_rt_top_id, d_moe_part_d, (uint64_t)ng, (uint64_t)Pd};
+        b70_batch_dispatch(b70, e_moe_dn1, (uint32_t)(64 * ng * Pd), 1, 1, 1, 1, 1, a4, 6, 1);
+        uint64_t a5[8] = {d_moe_part_d, mtp.sc_pool, d_rt_top_id, d_rt_top_w, d_y_shared, d_y_tmp, (uint64_t)ng, (uint64_t)Pd};
+        b70_batch_dispatch(b70, k_m1_comb, 32, 1, 1, 16, 1, 1, a5, 8, 1);
+      }
+
+      // 5. Residual add + shared_head.norm -> update d_mtp_prev_h[0] & run shared lm_head + Top-32!
+      {
+        uint64_t wf32 = (mtp_mode & 4) ? 2ULL : 1ULL;
+        uint64_t aar[7] = {d_mtp_res, d_y_tmp, mtp.shared_norm, d_h_final_f16, d_mtp_prev_h, 1ULL, wf32};
+        b70_batch_dispatch(b70, k_add_rms, 1, 1, 1, 16, 1, 1, aar, 7, 1);
+      }
     }
     emit_exl3(d_h_final_f16, lm_head, d_logits, false, 1);
     {
@@ -4586,9 +4857,31 @@ struct Glm53Engine {
     b70_batch_submit_async(b70);
   }
 
-  // Restore Slot-0 KDA checkpoint & replay the exact `n_acc` accepted tokens from replay_qkv/decay/beta!
+  // Restore Slot-0 KDA + DSA tail checkpoint & replay exact `n_acc` accepted tokens (100% bit-exact up to 128K!)
+  void replay_dsa_tails_slot0(int n_acc, int pos0) {
+    if (n_acc <= 0) return;
+    int s0[8] = {0}, ps[8] = {0};
+    for (int i = 0; i < n_acc; ++i) ps[i] = pos0 + i;
+    b70_batch_begin(b70);
+    uint64_t sl_va = b70_batch_reserve_ind(b70, s0, (size_t)n_acc * 4);
+    uint64_t ps_va = b70_batch_reserve_ind(b70, ps, (size_t)n_acc * 4);
+    uint64_t nt = (4ULL * 128ULL * 4ULL) / 16ULL;
+    for (int l = 0; l < N_LAYERS; ++l) {
+      if (!layers[l].is_dsa || !layers[l].dsa.replay_idx_k) continue;
+      const DsaWeightsVA &D = layers[l].dsa;
+      uint64_t a1[3] = {D.tail_k_ckpt, D.tail_k, nt};
+      uint64_t a2[3] = {D.tail_g_ckpt, D.tail_g, nt};
+      b70_batch_dispatch(b70, k_copy, (uint32_t)((nt + 15) / 16), 1, 1, 16, 1, 1, a1, 3, 0);
+      b70_batch_dispatch(b70, k_copy, (uint32_t)((nt + 15) / 16), 1, 1, 16, 1, 1, a2, 3, 1);
+      uint64_t aup[10] = {D.replay_idx_k, D.replay_idx_g, D.tail_k, D.tail_g, D.kpool_ape, D.k_pool,
+                          sl_va, ps_va, (uint64_t)n_acc, (uint64_t)(active_kv_stride / 4)};
+      b70_batch_dispatch(b70, k_kp_upd, 1, 1, 1, 16, 1, 1, aup, 10, 1);
+    }
+    b70_batch_submit_async(b70);
+  }
+
   void ckpt_replay_slot0(int n_acc, int pos0, bool also_restore_mtp_tail) {
-    if (use_rec_kda && !also_restore_mtp_tail && n_acc >= 1 && n_acc <= 6) {
+    if (use_rec_kda && !also_restore_mtp_tail && n_acc >= 1 && n_acc <= 8) {
       B70Recorded &rr = rec_ckpt_replay[n_acc];
       if (!rr.bb_va) {
         int s0_arr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -4607,8 +4900,8 @@ struct Glm53Engine {
             b70_batch_dispatch(b70, k_kda_conv_m, 24576 / 16, 1, 1, 16, 1, 1, ac, 6, 1);
             uint64_t an[8] = {d_qkv_conv, d_kda_fg, d_kda_ab, Kda.A_log, Kda.dt_bias, d_kda_g, d_kda_ab + 1024ULL, (uint64_t)n_acc};
             b70_batch_dispatch(b70, k_kda_ngb, (uint32_t)(n_acc * 64), 1, 1, 16, 1, 1, an, 8, 1);
-            uint64_t ad[7] = {d_qkv_conv, Kda.replay_decay, Kda.replay_beta, Kda.S_pool, sl_va, d_kda_out, (uint64_t)n_acc};
-            b70_batch_dispatch(b70, k_kda_dec, 64 * 8, 1, 1, 16, 1, 1, ad, 7, 1);
+            uint64_t ad[6] = {d_qkv_conv, Kda.replay_decay, Kda.replay_beta, Kda.S_pool, d_kda_out, (uint64_t)n_acc};
+            b70_batch_dispatch(b70, e_kda_pf, 64 * 32, 1, 1, 1, 1, 1, ad, 6, 1);
           }
         }
         if (n_acc > 1) {
@@ -4619,7 +4912,7 @@ struct Glm53Engine {
         rr = b70_batch_end_record(b70, 0);
       }
       b70_submit_recorded_async(b70, &rr);
-      (void)pos0;
+      replay_dsa_tails_slot0(n_acc, pos0);
       return;
     }
     int s0_arr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -4680,7 +4973,7 @@ struct Glm53Engine {
       b70_batch_dispatch(b70, k_copy, (uint32_t)((nh + 15) / 16), 1, 1, 16, 1, 1, ac, 3, 1);
     }
     b70_batch_submit(b70, 10.0);
-    (void)pos0;
+    replay_dsa_tails_slot0(n_acc, pos0);
   }
 
   // Advance MTP KV cache on Slot 0 for the `n_acc` accepted tokens after verify (so MTP stays 100% synced!)
@@ -4741,6 +5034,7 @@ struct Glm53Engine {
     if (slot == 0 && kv_base == 0) active_kv_stride = max_ctx;
     else                           active_kv_stride = (max_ctx / MAX_SLOTS) & ~3;
     reset_slot(slot, kv_base);
+    if (slot == 0) slot0_history.assign(token_ids, token_ids + n_toks);
 
     Top32Pkt last_pkt{};
     if (n_toks >= 8) {
@@ -5046,7 +5340,7 @@ struct Glm53Engine {
         for (int j = 0; j < cnt; ++j) {
           int gid = base_gid + nvme_cold_e[(size_t)(i0 + j)];
           uint8_t *dst = nvme_ring + (size_t)(half_idx * HALF + j) * TR_SLOT_BYTES;
-          enqueue_expert_trellis_reqs(gid, dst, b_use_cached_fd, reqs);
+          enqueue_expert_trellis_reqs(gid, dst, b_use_cached_fd || (decode_cache && exp_in_ubc_tier[(size_t)gid]), reqs);
         }
         double tn0 = now_ms();
         nvme_pool.read_batch(reqs);
@@ -5212,6 +5506,10 @@ struct Glm53Engine {
 
     int n_out = 0;
     int cur_tok = first_tok;
+    int dbg_cnt_m[9] = {}, dbg_acc_m[9] = {};
+    double dbg_ms_m[9] = {}, dbg_dft_ms = 0.0;
+    int dbg_tot_dft = 0, dbg_tot_acc_dft = 0, dbg_dft_calls = 0;
+    slot0_history.push_back(cur_tok);
     if (out_ids) out_ids[n_out] = cur_tok;
     n_out++;
     if (cb) {
@@ -5222,8 +5520,9 @@ struct Glm53Engine {
     if (stop_on_eos && (cur_tok == EOS_ID_0 || cur_tok == EOS_ID_1 || cur_tok == EOS_ID_2)) return n_out;
 
     while (n_out < max_new) {
-      // Plain autoregressive fallback if !has_mtp, mtp_k == 0, or only 1 token left
-      if (!has_mtp || mtp_k <= 0 || (max_new - n_out) == 1) {
+      // Plain autoregressive fallback if !has_mtp, (mtp_k == 0 && (stochastic || ngram_k == 0)), or only 1 token left
+      bool can_spec = has_mtp && ((mtp_k > 0) || (!stochastic && ngram_k > 0));
+      if (!can_spec || (max_new - n_out) == 1) {
         int sl = 0, ps = slots[0].pos, kb = 0;
         Top32Pkt pkt{};
         if (step_batch(1, &sl, &ps, &kb, &cur_tok, true, &pkt, nullptr, false, has_mtp) != 0) return -1;
@@ -5231,6 +5530,7 @@ struct Glm53Engine {
         int ids[32]; float probs[32];
         int n = build_top32_dist(pkt, temperature, top_p, top_k, ids, probs);
         cur_tok = sample_dist(ids, probs, n, rng);
+        slot0_history.push_back(cur_tok);
         if (out_ids) out_ids[n_out] = cur_tok;
         n_out++;
         if (cb) {
@@ -5242,45 +5542,98 @@ struct Glm53Engine {
       }
 
       int rem = max_new - n_out;
-      int K_max = std::min(mtp_k, std::min(5, rem - 1));
+      int max_k_spec = std::max(mtp_k, (!stochastic ? ngram_k : 0));
+      int K_max = std::min(max_k_spec, std::min(7, rem - 1));
       int pos0  = slots[0].pos;
 
-      // 1. Draft up to K_max tokens purely in B70 VRAM with Confidence-Gated Adaptive MTP!
-      //    Drafting ONLY touches mtp.* (never Slot-0 main KDA/DSA states), so we draft FIRST:
-      //    if draft k has low probability (< mtp_conf or cum_p < mtp_cum_conf), STOP drafting
-      //    so we NEVER burn SSD NVMe bandwidth on likely-rejected speculative tokens! (100% lossless!)
+      // 1. Hybrid N-Gram Prompt-Lookup (0.02 ms, 0 B VRAM, 100% lossless greedy!) + Adaptive MTP Layer 45!
       double td0 = now_ms();
       int draft[8] = {0};
       int q_ids[8][32]; float q_probs[8][32]; int q_n[8] = {0};
       int in_tok = cur_tok;
       int K_kept = 0, draft_ran = 0;
-      float cum_p = 1.0f;
-      for (int k = 0; k < K_max; ++k) {
-        Top32Pkt dpkt{};
-        if (mtp_draft_step(in_tok, pos0 - 1 + k, dpkt) != 0) return -1;
-        draft_ran = k + 1;
-        q_n[k] = build_top32_dist(dpkt, temperature, top_p, top_k, q_ids[k], q_probs[k]);
-        int chosen = sample_dist(q_ids[k], q_probs[k], q_n[k], rng);
-        // Exact softmax probability of chosen draft token under MTP distribution:
-        float tok_p = 0.0f;
-        for (int i = 0; i < 32; ++i) {
-          if (dpkt.ids[i] == chosen) { tok_p = expf(dpkt.vals[i] - dpkt.lse); break; }
+
+      // 1a. Fast longest-first 6..3-gram suffix lookup over recent slot0_history (greedy lossless!)
+      int ng_cand[8] = {0};
+      int ng_len = 0;
+      if (!stochastic && ngram_k > 0 && slot0_history.size() >= 6) {
+        int H = (int)slot0_history.size();
+        int scan_lo = std::max(0, H - 16384);
+        int ng_lim = std::min(ngram_k, K_max);
+        for (int mlen = 6; mlen >= 3 && ng_len == 0; --mlen) {
+          if (H < mlen + 2) continue;
+          const int *pat = slot0_history.data() + (H - mlen);
+          for (int j = H - mlen - 1; j >= scan_lo + mlen - 1; --j) {
+            bool ok = true;
+            for (int r = 0; r < mlen; ++r) {
+              if (slot0_history[(size_t)(j - mlen + 1 + r)] != pat[r]) { ok = false; break; }
+            }
+            if (ok) {
+              int avail = std::min(ng_lim, (H - mlen) - j);
+              for (int k = 0; k < avail; ++k) ng_cand[ng_len++] = slot0_history[(size_t)(j + 1 + k)];
+              break;
+            }
+          }
         }
-        cum_p *= tok_p;
-        if (mtp_conf > 0.0f && (tok_p < mtp_conf || cum_p < mtp_cum_conf)) {
-          break; // Low confidence -> stop drafting here! (k=0 still cleanly synced MTP KV at pos0-1!)
+      }
+
+      // 1b. Unified MTP-Gated N-gram + High-Confidence Adaptive MTP Layer 45!
+      //     When ngram_mtp_conf > 0, MTP Layer 45 (~2.5 ms on persistent M4 arena) verifies each N-gram token,
+      //     instantly truncating wrong N-gram suffixes (saving ~250 ms/token of wasted NVMe reads!) and seamlessly
+      //     continuing with high-confidence MTP when N-gram diverges!
+      if (ng_len > 0 && (!has_mtp || ngram_mtp_conf <= 0.0f)) {
+        for (int k = 0; k < ng_len; ++k) draft[K_kept++] = ng_cand[k];
+        if (has_mtp && mtp_k > 0) {
+          advance_mtp_kv_accepted(&cur_tok, 1, pos0 - 1);
+          draft_ran = 1;
         }
-        draft[K_kept++] = chosen;
-        in_tok = chosen;
-        if (k == 0 && K_max > 1) {
-          // Save post-k=0 MTP tail checkpoint BEFORE k=1 writes mpos=pos0!
-          b70_batch_begin(b70);
-          uint64_t nt = (4ULL * 128ULL * 4ULL) / 16ULL;
-          uint64_t a1[3] = {mtp.dsa.tail_k, mtp.dsa.tail_k_ckpt, nt};
-          uint64_t a2[3] = {mtp.dsa.tail_g, mtp.dsa.tail_g_ckpt, nt};
-          b70_batch_dispatch(b70, k_copy, (uint32_t)((nt + 15) / 16), 1, 1, 16, 1, 1, a1, 3, 0);
-          b70_batch_dispatch(b70, k_copy, (uint32_t)((nt + 15) / 16), 1, 1, 16, 1, 1, a2, 3, 0);
-          b70_batch_submit_async(b70);
+      } else if (has_mtp && (mtp_k > 0 || ng_len > 0)) {
+        bool ng_active = (!stochastic && ng_len > 0);
+        float cum_p = 1.0f;
+        for (int k = 0; k < K_max; ++k) {
+          if (!ng_active && k >= mtp_k) break;
+          Top32Pkt dpkt{};
+          if (mtp_draft_step(in_tok, pos0 - 1 + k, dpkt) != 0) return -1;
+          draft_ran = k + 1;
+          q_n[k] = build_top32_dist(dpkt, temperature, top_p, top_k, q_ids[k], q_probs[k]);
+          int chosen = sample_dist(q_ids[k], q_probs[k], q_n[k], rng);
+          float tok_p = 0.0f;
+          for (int i = 0; i < 32; ++i) {
+            if (dpkt.ids[i] == chosen) { tok_p = expf(dpkt.vals[i] - dpkt.lse); break; }
+          }
+          int accepted_tok = -1;
+          if (ng_active && k < ng_len) {
+            float ng_p = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+              if (dpkt.ids[i] == ng_cand[k]) { ng_p = expf(dpkt.vals[i] - dpkt.lse); break; }
+            }
+            if (ng_p >= ngram_mtp_conf) {
+              accepted_tok = ng_cand[k];
+            } else {
+              ng_active = false;
+            }
+          } else {
+            ng_active = false;
+          }
+          if (accepted_tok < 0) {
+            if (k >= mtp_k) break;
+            cum_p *= tok_p;
+            if (mtp_conf > 0.0f && (tok_p < mtp_conf || cum_p < mtp_cum_conf)) {
+              break; // Low confidence -> stop drafting here! (k=0 still cleanly synced MTP KV at pos0-1!)
+            }
+            accepted_tok = chosen;
+          }
+          draft[K_kept++] = accepted_tok;
+          in_tok = accepted_tok;
+          if (k == 0 && K_max > 1) {
+            b70_batch_begin(b70);
+            uint64_t nt = (4ULL * 128ULL * 4ULL) / 16ULL;
+            uint64_t a1[3] = {mtp.dsa.tail_k, mtp.dsa.tail_k_ckpt, nt};
+            uint64_t a2[3] = {mtp.dsa.tail_g, mtp.dsa.tail_g_ckpt, nt};
+            b70_batch_dispatch(b70, k_copy, (uint32_t)((nt + 15) / 16), 1, 1, 16, 1, 1, a1, 3, 0);
+            b70_batch_dispatch(b70, k_copy, (uint32_t)((nt + 15) / 16), 1, 1, 16, 1, 1, a2, 3, 0);
+            b70_batch_submit_async(b70);
+          }
         }
       }
       stats.ms_mtp_draft += now_ms() - td0;
@@ -5298,7 +5651,10 @@ struct Glm53Engine {
       for (int m = 0; m < M_ver; ++m) { sl_v[m] = 0; kb_v[m] = 0; ps_v[m] = pos0 + m; }
       Top32Pkt p_pkts[8];
       if (step_batch(M_ver, sl_v, ps_v, kb_v, tok_v, true, p_pkts, nullptr, K_dft > 0, true) != 0) return -1;
-      stats.ms_mtp_verify += now_ms() - tv0;
+      double dt_v = now_ms() - tv0;
+      stats.ms_mtp_verify += dt_v;
+      dbg_dft_ms += (tv0 - td0);
+      dbg_dft_calls += draft_ran;
 
       // 4. Exact greedy / rejection sampling acceptance
       int v_out[8] = {0};
@@ -5348,6 +5704,7 @@ struct Glm53Engine {
 
       bool hit_stop = false, soft_preempt = false;
       for (int j = 0; j < n_acc && n_out < max_new; ++j) {
+        slot0_history.push_back(v_out[j]);
         if (out_ids) out_ids[n_out] = v_out[j];
         n_out++;
         if (cb) {
@@ -5365,8 +5722,11 @@ struct Glm53Engine {
       stats.tokens_done -= (uint64_t)(M_ver - n_acc);
       stats.mtp_steps++;
       stats.mtp_accepted += (uint64_t)n_acc;
+      if (M_ver <= 8) { dbg_cnt_m[M_ver]++; dbg_acc_m[M_ver] += n_acc; dbg_ms_m[M_ver] += dt_v; }
+      dbg_tot_dft += K_dft;
+      dbg_tot_acc_dft += (n_acc - 1);
 
-      if (mtp_debug && stats.mtp_steps < 8) {
+      if (mtp_debug >= 2 && stats.mtp_steps < 12) {
         fprintf(stderr, "MTP_DBG mode=%d pos0=%d n_acc=%d/%d | draft=[", mtp_mode, pos0, n_acc, M_ver);
         for (int k = 0; k < K_dft; ++k) fprintf(stderr, "%s%d", k ? "," : "", draft[k]);
         fprintf(stderr, "] target=[");
@@ -5404,6 +5764,19 @@ struct Glm53Engine {
       }
       stats.ms_mtp_rollback += now_ms() - trb0;
       if (hit_stop || soft_preempt) break;
+    }
+    if (mtp_debug >= 1 && (dbg_tot_dft > 0 || dbg_cnt_m[1] > 0)) {
+      fprintf(stderr, "MTP_XRAY out=%d dft_calls=%d(%.1fms/call) dft_acc=%d/%d(%.1f%%) | ",
+              n_out, dbg_dft_calls, dbg_dft_calls ? dbg_dft_ms / dbg_dft_calls : 0.0,
+              dbg_tot_acc_dft, dbg_tot_dft, dbg_tot_dft ? 100.0 * dbg_tot_acc_dft / dbg_tot_dft : 0.0);
+      for (int m = 1; m <= 8; ++m) {
+        if (dbg_cnt_m[m] > 0) {
+          fprintf(stderr, "M%d:%dx(%.0fms,acc=%.2f,%.2ft/s) ", m, dbg_cnt_m[m],
+                  dbg_ms_m[m] / dbg_cnt_m[m], (double)dbg_acc_m[m] / dbg_cnt_m[m],
+                  dbg_ms_m[m] > 0 ? 1000.0 * dbg_acc_m[m] / dbg_ms_m[m] : 0.0);
+        }
+      }
+      fprintf(stderr, "\n");
     }
     return n_out;
   }
@@ -5969,6 +6342,7 @@ struct Glm53Engine {
     nvme_pool.destroy();
     if (amx_inited) { amx_pf.destroy(); amx_inited = false; }
     if (metal) { exl3m_k3_destroy(metal); metal = nullptr; }
+    if (mtp_arena && mtp_arena != MAP_FAILED) { munmap(mtp_arena, mtp_arena_bytes); mtp_arena = nullptr; }
     if (nvme_ring && nvme_ring != MAP_FAILED) { munmap(nvme_ring, nvme_ring_bytes); nvme_ring = nullptr; }
     if (host_scales && host_scales != MAP_FAILED) { munmap(host_scales, host_scales_bytes); host_scales = nullptr; }
     lru.destroy();
@@ -6031,8 +6405,14 @@ int g53_teacher_force_logprobs(Glm53Engine *e, const int *token_ids, int n_toks,
 
 int  g53_has_mtp(Glm53Engine *e)       { return e->has_mtp ? 1 : 0; }
 int  g53_max_slots(Glm53Engine *e)     { (void)e; return Glm53Engine::MAX_SLOTS; }
-void g53_set_mtp_k(Glm53Engine *e, int k) { e->mtp_k = std::clamp(k, 0, 6); }
+void g53_set_mtp_k(Glm53Engine *e, int k) { e->mtp_k = std::clamp(k, 0, 7); }
 void g53_set_mtp_mode(Glm53Engine *e, int m) { e->mtp_mode = m; }
+void g53_set_ngram_k(Glm53Engine *e, int k) { e->ngram_k = std::clamp(k, 0, 7); }
+void g53_set_ngram_mtp_conf(Glm53Engine *e, float c) { e->ngram_mtp_conf = c; }
+void g53_set_spec_scratch(Glm53Engine *e, int v) { e->spec_scratch = v ? 1 : 0; }
+void g53_set_split_miss_min(Glm53Engine *e, int v) { e->split_miss_min = std::clamp(v, 2, 64); }
+void g53_set_promo_fix(Glm53Engine *e, int v) { e->promo_sync_fix = v ? 1 : 0; }
+void g53_set_dec_nvme_thr(Glm53Engine *e, int nt) { e->dec_nvme_thr = std::clamp(nt, 1, 32); }
 void g53_set_pf_knobs(Glm53Engine *e, int b70_pct, int amx_pct, int use_x4) {
   if (b70_pct >= 0) e->pf_b70_pct = std::clamp(b70_pct, 0, 80);
   if (amx_pct >= 0) e->pf_amx_pct = std::clamp(amx_pct, 0, 80);
@@ -6054,7 +6434,7 @@ void g53_set_cache_knobs(Glm53Engine *e, int decode_cache, int dyn_promo, int sh
   if (core_pct >= 0) {
     int cp = std::clamp(core_pct, 0, 100);
     e->b70_core_end = Glm53Engine::N_STAGE_B70 + (e->n_b70_experts * cp) / 100;
-    e->b70_clock_hand = std::min(e->b70_core_end, e->b70_active_end);
+    e->b70_clock_hand = std::max(e->b70_core_end, e->b70_active_end - 1);
   }
   if (promo_hits >= 1) e->promo_min_hits = promo_hits;
 }

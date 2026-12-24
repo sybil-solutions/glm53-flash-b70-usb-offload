@@ -1466,6 +1466,19 @@ int exl3m_k3_register_extra(Exl3MetalK3 *ctx, void *base, size_t len) {
   }
 }
 
+int exl3m_k3_bind_chunk(Exl3MetalK3 *ctx, int chunk_idx, void *base, size_t len) {
+  if (!ctx || chunk_idx < ctx->n_chunks || chunk_idx >= 8 || !base || len == 0) return -1;
+  @autoreleasepool {
+    id<MTLBuffer> buf = [ctx->device newBufferWithBytesNoCopy:base length:len
+                                                      options:MTLResourceStorageModeShared deallocator:nil];
+    if (!buf) { fprintf(stderr, "exl3m_k3: bind_chunk %d failed (%zu bytes)\n", chunk_idx, len); return -1; }
+    ctx->arena_bufs[chunk_idx] = buf;
+    ctx->arena_base[chunk_idx] = (uintptr_t)base;
+    ctx->arena_end[chunk_idx]  = (uintptr_t)base + len;
+    return 0;
+  }
+}
+
 static bool resolve_tr_addr(Exl3MetalK3 *ctx, const void *ptr, uint64_t &gpu_addr, id<MTLBuffer> __strong &buf_out) {
   uintptr_t a = (uintptr_t)ptr;
   for (int ci = 0; ci < ctx->n_chunks; ++ci) {
