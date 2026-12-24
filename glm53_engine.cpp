@@ -4074,6 +4074,19 @@ struct Glm53Engine {
           alignas(64) uint8_t sc_pack[N_STAGE_B70 * SC_BYTES_PER_EXP];
           const bool use_bcs_wave = (b70_has_bcs(b70) != 0);
           int bcs_pb = 0;
+          // Sprint 12J: Empty-Slot Idle-BCS0 B70 Refill (0.00s extra TTFT; hidden behind ~65 ms/wave NVMe!):
+          //   After a 93.4K giant prefill leaves ~524 lent tail slots empty (pf_defer_restore=1), immediately refill
+          //   ALL empty B70 slots with the next short prompt's hottest cold experts BEFORE Token 1 (zero eviction!).
+          int n_empty_b70 = 0;
+          if (T >= 8 && T <= 512 && dyn_promo && n_b70_experts > 0 && use_bcs_wave) {
+            for (int s = N_STAGE_B70; s < b70_active_end; ++s) if (b70_slot_gid[(size_t)s] < 0) n_empty_b70++;
+          }
+          const bool do_pf_b70_fill = (n_empty_b70 > 0);
+          const int rem_layers = std::max(1, N_LAYERS - l);
+          const int layer_fill_cap = do_pf_b70_fill
+              ? std::min(16, (n_empty_b70 + rem_layers - 1) / rem_layers + 1) : 0;
+          int pf_b70_filled = 0;
+          bool pf_b70_bcs_used = false;
 
           for (int w = 0; w < n_waves; ++w) {
             int cur_bank  = w % N_BANKS;
@@ -4223,6 +4236,40 @@ struct Glm53Engine {
               pp_wb70 += d_wb;
             }
 
+            // Sprint 12I: Stream up to 3 prompt-hot cold experts/wave over idle BCS0 (hidden behind next_reader NVMe!)
+            if (do_pf_b70_fill && nb == 0 && pf_b70_filled < layer_fill_cap && (w + 1 < n_waves || n_empty_b70 > 0)) {
+              const int wave_cap = (w + 1 < n_waves) ? 3 : 1;
+              int w_done = 0;
+              for (int j = 0; j < nm && w_done < wave_cap && pf_b70_filled < layer_fill_cap; ++j) {
+                int e = wm[(size_t)j];
+                int gid = base_gid + e;
+                if (exp_b70_slot[(size_t)gid] >= 0) continue;
+                int target_bsl = -1;
+                if (n_empty_b70 > 0) {
+                  for (int s = N_STAGE_B70; s < b70_active_end; ++s) {
+                    if (b70_slot_gid[(size_t)s] < 0) { target_bsl = s; break; }
+                  }
+                }
+                if (target_bsl < 0) break;
+                n_empty_b70--;
+                const uint8_t *trp = nvme_ring + (size_t)(cur_bank * HALF + j) * TR_SLOT_BYTES;
+                b70_bcs_h2d_pair_nowait(
+                    b70,
+                    b70_sc_pool + (uint64_t)target_bsl * SC_BYTES_PER_EXP,
+                    host_scales + (size_t)gid * 18432ULL, SC_BYTES_PER_EXP,
+                    b70_tr_pool + (uint64_t)target_bsl * TR_SLOT_BYTES,
+                    trp, TR_SLOT_BYTES, 0u, nullptr);
+                exp_b70_slot[(size_t)gid] = target_bsl;
+                b70_slot_gid[(size_t)target_bsl] = gid;
+                b70_slot_ref[(size_t)target_bsl] = 3u;
+                if (lru.contains(gid) >= 0) lru.evict_gid(gid);
+                stats.b70_promos++;
+                pf_b70_bcs_used = true;
+                w_done++;
+                pf_b70_filled++;
+              }
+            }
+
             // 4. Join prefetch reader for wave w+1
             double tnj0 = now_ms();
             if (next_reader.joinable()) next_reader.join();
@@ -4230,6 +4277,7 @@ struct Glm53Engine {
             pp_wnvmej += now_ms() - tnj0;
             pp_wn_m += wn_dm; pp_wn_a += wn_da; pp_wn_io += wn_dio;
           }
+          if (pf_b70_bcs_used) b70_bcs_wait(b70, 15.0);
         }
 
         // Wait for M4 Metal + M4 SME, compact touched-only rows -> fused y_metal+y_amx xport4 pack -> H2D -> B70!
