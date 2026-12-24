@@ -150,44 +150,73 @@ kernel void xport4_unpack_add_f32(global const uchar *src, global float *y_acc, 
   y_acc[off + 1] += v1;
 }
 
+// Compact Touched-Only Q4 Unpack: src[i, 4096] -> y_acc[tok_idx[i], 4096] += v (zero-overhead skip of untouched tokens!)
+// Grid: (N * 128) * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void xport4_unpack_add_f32_idx(
+    global const uchar *src,
+    global const uint  *tok_idx,
+    global float       *y_acc,
+    int N)
+{
+  int gid = get_group_id(0);
+  int lane = get_local_id(0);
+  int grp = gid & 127;
+  int i   = gid >> 7;
+  if (i >= N) return;
+  uint m = tok_idx[i];
+  global const uchar *in = src + ((ulong)i * 128ul + (ulong)grp) * 18ul;
+  float sc = (float)(*(global const half *)in);
+  uchar pk = in[2 + lane];
+  float v0 = ((float)((int)(pk & 0xFu) - 8)) * sc;
+  float v1 = ((float)((int)(pk >> 4) - 8)) * sc;
+  ulong off = (ulong)m * 4096ul + (ulong)grp * 32ul + (ulong)(lane * 2);
+  y_acc[off]     += v0;
+  y_acc[off + 1] += v1;
+}
+
 // =========================================================================
 // 2. mHC Hyper-Connections (Decode FP32 & Prefill BF16, 20-iter Sinkhorn-Knopp)
 // =========================================================================
 
-// 2a. Decode FP32 partials: grid (64 * 16, M) -> local (16, 1) -> 64 chunks of 256 elems per row m!
-// Computes partials[m, chunk=0..63, 0..24] (0..23 = x @ fn_f16^T, 24 = sum x^2)
+// 2a. Decode FP32 partials: grid (128 * 16, M) -> local (16, 1) -> 128 chunks of 128 elems per row m!
+// Computes partials[m, chunk=0..127, 0..24] (0..23 = x @ fn_f16^T, 24 = sum x^2) using vectorized float4/half4 loads!
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void mhc_pre_partials_f32(
     global const float *streams, // [M, 16384] FP32
     global const half  *fn_f16,  // [24, 16384] FP16
-    global float *partials,      // [M, 64, 25] FP32
+    global float *partials,      // [M, 128, 25] FP32
     int M)
 {
-  int ch   = get_group_id(0); // 0..63
+  int ch   = get_group_id(0); // 0..127
   int m    = get_group_id(1);
   int lane = get_local_id(0); // 0..15
   if (m >= M) return;
-  const int k0 = ch * 256;
+  const int k0 = ch * 128;
   global const float *xm = streams + (ulong)m * 16384ul;
 
   float sq = 0.0f;
   float acc[24];
+  #pragma unroll
   for (int j = 0; j < 24; ++j) acc[j] = 0.0f;
 
-  for (int off = lane; off < 256; off += 16) {
+  for (int off = lane * 4; off < 128; off += 64) {
     int c = k0 + off;
-    float xv = xm[c];
-    sq = fma(xv, xv, sq);
+    float4 xv = vload4(0, xm + c);
+    sq = fma(xv.x, xv.x, fma(xv.y, xv.y, fma(xv.z, xv.z, fma(xv.w, xv.w, sq))));
+    #pragma unroll
     for (int j = 0; j < 24; ++j) {
-      acc[j] = fma(xv, (float)fn_f16[(ulong)j * 16384ul + (ulong)c], acc[j]);
+      half4 wv = vload4(0, fn_f16 + (ulong)j * 16384ul + (ulong)c);
+      acc[j] = fma(xv.x, (float)wv.x, fma(xv.y, (float)wv.y, fma(xv.z, (float)wv.z, fma(xv.w, (float)wv.w, acc[j]))));
     }
   }
   sq = sub_group_reduce_add(sq);
+  #pragma unroll
   for (int j = 0; j < 24; ++j) acc[j] = sub_group_reduce_add(acc[j]);
   if (lane == 0) {
-    global float *dst = partials + ((ulong)m * 64ul + (ulong)ch) * 25ul;
-    for (int j = 0; j < 24; ++j) dst[j] = acc[j];
-    dst[24] = sq;
+    global float *dst = partials + (ulong)m * (25ul * 128ul);
+    for (int j = 0; j < 24; ++j) dst[(ulong)j * 128ul + (ulong)ch] = acc[j];
+    dst[24ul * 128ul + (ulong)ch] = sq;
   }
 }
 
@@ -196,7 +225,7 @@ kernel void mhc_pre_partials_f32(
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void mhc_pre_finalize_norm_f32(
     global const float  *streams,  // [M, 4, 4096] FP32
-    global const float  *partials, // [M, 64, 25] FP32
+    global const float  *partials, // [M, 25, 128] FP32 (contiguous per j!)
     global const float  *hc_base,  // [24] FP32
     global const float  *hc_scale, // [3]  FP32
     global const ushort *norm_w,   // [4096] BF16
@@ -209,11 +238,13 @@ kernel void mhc_pre_finalize_norm_f32(
   int ln = get_local_id(0);
   if (m >= M) return;
 
-  global const float *pm = partials + (ulong)m * (64ul * 25ul);
+  global const float *pm = partials + (ulong)m * (25ul * 128ul);
   float mix[25];
   for (int j = 0; j < 25; ++j) {
-    float s = pm[(ln + 0) * 25 + j] + pm[(ln + 16) * 25 + j]
-            + pm[(ln + 32) * 25 + j] + pm[(ln + 48) * 25 + j];
+    global const float *pj = pm + (ulong)j * 128ul;
+    float4 a = vload4(0, pj + ln * 4);
+    float4 b = vload4(0, pj + 64 + ln * 4);
+    float s = (a.x + a.y + a.z + a.w) + (b.x + b.y + b.z + b.w);
     mix[j] = sub_group_reduce_add(s);
   }
   float rmr = rsqrt(mix[24] * (1.0f / 16384.0f) + MHC_RMS_EPS);
@@ -251,23 +282,36 @@ kernel void mhc_pre_finalize_norm_f32(
   comb_out[(ulong)m * 16ul + (ulong)ln] = v;
 
   global const float *xm = streams + (ulong)m * 16384ul;
+  global half *om = out_f16 + (ulong)m * 4096ul;
   float sumsq = 0.0f;
-  for (int d = ln; d < 4096; d += 16) {
-    float c = p0 * xm[d] + p1 * xm[4096 + d] + p2 * xm[8192 + d] + p3 * xm[12288 + d];
-    c = (float)(half)fmin(fmax(c, -65504.0f), 65504.0f);
-    sumsq = fma(c, c, sumsq);
+  // Pass 1: vectorized float4 collapse -> cache half4 in L1-hot out_f16 (only 8 KiB!) -> avoids reading 64 KiB streams twice!
+  for (int d = ln * 4; d < 4096; d += 64) {
+    float4 c = p0 * vload4(0, xm + d)
+             + p1 * vload4(0, xm + 4096 + d)
+             + p2 * vload4(0, xm + 8192 + d)
+             + p3 * vload4(0, xm + 12288 + d);
+    c = fmin(fmax(c, (float4)(-65504.0f)), (float4)(65504.0f));
+    half4 ch = (half4)((half)c.x, (half)c.y, (half)c.z, (half)c.w);
+    vstore4(ch, 0, om + d);
+    float4 cf = (float4)((float)ch.x, (float)ch.y, (float)ch.z, (float)ch.w);
+    sumsq = fma(cf.x, cf.x, fma(cf.y, cf.y, fma(cf.z, cf.z, fma(cf.w, cf.w, sumsq))));
   }
   float rmf = rsqrt(sub_group_reduce_add(sumsq) * (1.0f / 4096.0f) + MHC_RMS_EPS);
-  global half *om = out_f16 + (ulong)m * 4096ul;
-  for (int d = ln; d < 4096; d += 16) {
-    float c = p0 * xm[d] + p1 * xm[4096 + d] + p2 * xm[8192 + d] + p3 * xm[12288 + d];
-    c = (float)(half)fmin(fmax(c, -65504.0f), 65504.0f);
-    om[d] = (half)(c * rmf * bf16_to_f32(norm_w[d]));
+  // Pass 2: read 8 KiB L1-hot half4 + 8 KiB norm_w -> scale & store!
+  for (int d = ln * 4; d < 4096; d += 64) {
+    half4 ch = vload4(0, om + d);
+    ushort4 nw = vload4(0, norm_w + d);
+    half4 oh = (half4)(
+      (half)((float)ch.x * rmf * bf16_to_f32(nw.x)),
+      (half)((float)ch.y * rmf * bf16_to_f32(nw.y)),
+      (half)((float)ch.z * rmf * bf16_to_f32(nw.z)),
+      (half)((float)ch.w * rmf * bf16_to_f32(nw.w)));
+    vstore4(oh, 0, om + d);
   }
 }
 
-// 2c. Decode FP32 mHC post apply: X_new[m, g, d] = post[m, g] * (y[m, d] + y2[m, d]) + sum_h comb[m, h, g] * X[m, h, d]
-//     If has_y2 == 0, y2 is ignored. Grid: M * 4096
+// 2c. Decode FP32 mHC post apply (vectorized float4): X_new[m, g, d] = post[m, g] * (y1 + y2) + sum_h comb[m, h, g] * X[m, h, d]
+//     If has_y2 == 0, y2 is ignored. Grid: M * 1024 (M * 64 groups of 16)
 kernel void mhc_post_apply_f32(
     global float       *streams, // [M, 4, 4096] FP32 (in-place!)
     global const float *y1,      // [M, 4096] FP32
@@ -277,21 +321,26 @@ kernel void mhc_post_apply_f32(
     int M, int has_y2)
 {
   ulong id = get_global_id(0);
-  int m = (int)(id >> 12);
-  int d = (int)(id & 4095ul);
+  int m = (int)(id >> 10);
+  int d = (int)((id & 1023ul) << 2);
   if (m >= M) return;
-  float yv = y1[(ulong)m * 4096ul + (ulong)d];
-  if (has_y2) yv += y2[(ulong)m * 4096ul + (ulong)d];
+  float4 yv = vload4(0, y1 + (ulong)m * 4096ul + (ulong)d);
+  if (has_y2) yv += vload4(0, y2 + (ulong)m * 4096ul + (ulong)d);
   global float *xm = streams + (ulong)m * 16384ul + (ulong)d;
-  float x0 = xm[0], x1 = xm[4096], x2 = xm[8192], x3 = xm[12288];
-  global const float *po = post_in + (ulong)m * 4ul;
+  float4 x0 = vload4(0, xm);
+  float4 x1 = vload4(0, xm + 4096);
+  float4 x2 = vload4(0, xm + 8192);
+  float4 x3 = vload4(0, xm + 12288);
+  float4 po = vload4(0, post_in + (ulong)m * 4ul);
   global const float *cb = comb_in + (ulong)m * 16ul;
-  for (int g = 0; g < 4; ++g) {
-    float o = po[g] * yv
-            + cb[0 * 4 + g] * x0 + cb[1 * 4 + g] * x1
-            + cb[2 * 4 + g] * x2 + cb[3 * 4 + g] * x3;
-    xm[g * 4096] = o;
-  }
+  float4 c0 = vload4(0, cb);
+  float4 c1 = vload4(0, cb + 4);
+  float4 c2 = vload4(0, cb + 8);
+  float4 c3 = vload4(0, cb + 12);
+  vstore4(fma(po.x, yv, fma(c0.x, x0, fma(c1.x, x1, fma(c2.x, x2, c3.x * x3)))), 0, xm);
+  vstore4(fma(po.y, yv, fma(c0.y, x0, fma(c1.y, x1, fma(c2.y, x2, c3.y * x3)))), 0, xm + 4096);
+  vstore4(fma(po.z, yv, fma(c0.z, x0, fma(c1.z, x1, fma(c2.z, x2, c3.z * x3)))), 0, xm + 8192);
+  vstore4(fma(po.w, yv, fma(c0.w, x0, fma(c1.w, x1, fma(c2.w, x2, c3.w * x3)))), 0, xm + 12288);
 }
 
 // 2d. Decode FP32 final contract (mean of 4 streams) + RMSNorm -> h_f16 & h_f32
@@ -324,7 +373,7 @@ kernel void mhc_contract_norm_f32(
   }
 }
 
-// 2e. Prefill BF16 helpers: convert slice [C, 16384] BF16 -> FP16 + compute sq[C]
+// 2e. Prefill BF16 helpers: vectorized float4/half4 convert slice [C, 16384] BF16 -> FP16 + compute sq[C]
 // ZERO SLM! Grid: C * 16, local 16
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void mhc_bf16_to_f16_sq(
@@ -339,10 +388,12 @@ kernel void mhc_bf16_to_f16_sq(
   global const ushort *src = streams_bf16 + (ulong)(m_off + m) * 16384ul;
   global half *dst = x_f16_out + (ulong)m * 16384ul;
   float s = 0.0f;
-  for (int c = ln; c < 16384; c += 16) {
-    float v = bf16_to_f32(src[c]);
-    s = fma(v, v, s);
-    dst[c] = (half)fmin(fmax(v, -65504.0f), 65504.0f);
+  for (int c = ln * 4; c < 16384; c += 64) {
+    ushort4 u = vload4(0, src + c);
+    float4 v = (float4)(bf16_to_f32(u.x), bf16_to_f32(u.y), bf16_to_f32(u.z), bf16_to_f32(u.w));
+    s = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, s))));
+    v = fmin(fmax(v, (float4)(-65504.0f)), (float4)(65504.0f));
+    vstore4((half4)((half)v.x, (half)v.y, (half)v.z, (half)v.w), 0, dst + c);
   }
   float tot = sub_group_reduce_add(s);
   if (ln == 0) sq_out[m] = tot;
@@ -405,7 +456,7 @@ kernel void mhc_sinkhorn_from_mix(
   comb_out[(ulong)m * 16ul + (ulong)ln] = v;
 }
 
-// 2g. Prefill BF16 collapse + RMSNorm -> out_f16[C, 4096]
+// 2g. Prefill BF16 vectorized collapse + RMSNorm -> out_f16[C, 4096] (caches half4 in L1-hot out_f16!)
 // ZERO SLM! Grid: C * 16, local 16
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void mhc_collapse_norm_bf16(
@@ -423,18 +474,30 @@ kernel void mhc_collapse_norm_bf16(
   float p2 = pre_in[(ulong)m * 4ul + 2ul];
   float p3 = pre_in[(ulong)m * 4ul + 3ul];
   global const ushort *xm = streams_bf16 + (ulong)(m_off + m) * 16384ul;
+  global half *om = out_f16 + (ulong)m * 4096ul;
   float sumsq = 0.0f;
-  for (int d = ln; d < 4096; d += 16) {
-    float c = p0 * bf16_to_f32(xm[d]) + p1 * bf16_to_f32(xm[4096 + d])
-            + p2 * bf16_to_f32(xm[8192 + d]) + p3 * bf16_to_f32(xm[12288 + d]);
-    sumsq = fma(c, c, sumsq);
+  for (int d = ln * 4; d < 4096; d += 64) {
+    ushort4 u0 = vload4(0, xm + d);
+    ushort4 u1 = vload4(0, xm + 4096 + d);
+    ushort4 u2 = vload4(0, xm + 8192 + d);
+    ushort4 u3 = vload4(0, xm + 12288 + d);
+    float4 c = p0 * (float4)(bf16_to_f32(u0.x), bf16_to_f32(u0.y), bf16_to_f32(u0.z), bf16_to_f32(u0.w))
+             + p1 * (float4)(bf16_to_f32(u1.x), bf16_to_f32(u1.y), bf16_to_f32(u1.z), bf16_to_f32(u1.w))
+             + p2 * (float4)(bf16_to_f32(u2.x), bf16_to_f32(u2.y), bf16_to_f32(u2.z), bf16_to_f32(u2.w))
+             + p3 * (float4)(bf16_to_f32(u3.x), bf16_to_f32(u3.y), bf16_to_f32(u3.z), bf16_to_f32(u3.w));
+    sumsq = fma(c.x, c.x, fma(c.y, c.y, fma(c.z, c.z, fma(c.w, c.w, sumsq))));
+    c = fmin(fmax(c, (float4)(-65504.0f)), (float4)(65504.0f));
+    vstore4((half4)((half)c.x, (half)c.y, (half)c.z, (half)c.w), 0, om + d);
   }
   float rmf = rsqrt(sub_group_reduce_add(sumsq) * (1.0f / 4096.0f) + MHC_RMS_EPS);
-  global half *om = out_f16 + (ulong)m * 4096ul;
-  for (int d = ln; d < 4096; d += 16) {
-    float c = p0 * bf16_to_f32(xm[d]) + p1 * bf16_to_f32(xm[4096 + d])
-            + p2 * bf16_to_f32(xm[8192 + d]) + p3 * bf16_to_f32(xm[12288 + d]);
-    om[d] = (half)(c * rmf * bf16_to_f32(norm_w[d]));
+  for (int d = ln * 4; d < 4096; d += 64) {
+    half4 ch = vload4(0, om + d);
+    ushort4 nw = vload4(0, norm_w + d);
+    vstore4((half4)(
+      (half)((float)ch.x * rmf * bf16_to_f32(nw.x)),
+      (half)((float)ch.y * rmf * bf16_to_f32(nw.y)),
+      (half)((float)ch.z * rmf * bf16_to_f32(nw.z)),
+      (half)((float)ch.w * rmf * bf16_to_f32(nw.w))), 0, om + d);
   }
 }
 
@@ -750,6 +813,60 @@ kernel void mla_kv_norm_store(
   }
 }
 
+// Group-32 Symmetric Q8_0 MLA KV Cache Store (reclaims 660 MiB VRAM = +73 hot B70 experts + 1.88x less KV BW!)
+// kv_q8: [MAX_SLOTS * max_ctx, 512] char (512B-aligned), kv_sc: [MAX_SLOTS * max_ctx, 16] half (32B-aligned)
+// ZERO SLM, ZERO private memory! Grid: M * 16, local 16
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void mla_kv_norm_store_q8(
+    global const float  *kv_raw,    // [M, 512] FP32
+    global const ushort *kv_ln_w,   // [512] BF16
+    global char         *kv_q8,     // [MAX_SLOTS * max_ctx, 512] int8
+    global half         *kv_sc,     // [MAX_SLOTS * max_ctx, 16]  FP16
+    global const int    *slot_ids,  // [M] int32
+    global const int    *pos_ids,   // [M] int32
+    int M, int max_ctx)
+{
+  int m    = get_group_id(0);
+  int lane = get_local_id(0);
+  if (m >= M) return;
+  global const float *src = kv_raw + (ulong)m * 512ul;
+  float s = 0.0f;
+  for (int d = lane; d < 512; d += 16) {
+    float v = src[d];
+    s = fma(v, v, s);
+  }
+  float rms = rsqrt(sub_group_reduce_add(s) * (1.0f / 512.0f) + 1e-5f);
+  ulong dst_row = (ulong)slot_ids[m] * (ulong)max_ctx + (ulong)pos_ids[m];
+  global char *dq = kv_q8 + dst_row * 512ul;
+  global half *ds = kv_sc + dst_row * 16ul;
+  for (int g = 0; g < 16; ++g) {
+    int d0 = g * 32 + lane * 2;
+    float y0 = src[d0]     * rms * bf16_to_f32(kv_ln_w[d0]);
+    float y1 = src[d0 + 1] * rms * bf16_to_f32(kv_ln_w[d0 + 1]);
+    float am = sub_group_reduce_max(fmax(fabs(y0), fabs(y1)));
+    float sc = (am > 1e-12f) ? (am * (1.0f / 127.0f)) : 0.0f;
+    float inv = (am > 1e-12f) ? (127.0f / am) : 0.0f;
+    if (lane == 0) ds[g] = (half)sc;
+    dq[d0]     = (char)clamp((int)rint(y0 * inv), -127, 127);
+    dq[d0 + 1] = (char)clamp((int)rint(y1 * inv), -127, 127);
+  }
+}
+
+// Fast FP32 Split-K Reduction with optional scale (used by EsimdF16GemvM1 / P-split F16 GEMM!)
+// Grid: ceil(M * N / 16) * 16, local 16
+kernel void f32_reduce_splitk(
+    global const float *part, // [P, M, N] FP32
+    global float       *out,  // [M, N] FP32
+    int M, int N, int P, float scale)
+{
+  ulong id = get_global_id(0);
+  ulong tot = (ulong)M * (ulong)N;
+  if (id >= tot) return;
+  float s = 0.0f;
+  for (int p = 0; p < P; ++p) s += part[(ulong)p * tot + id];
+  out[id] = s * scale;
+}
+
 // DSA Indexer Q Hadamard-128 rotation: wq_b [M, 32, 128] FP32 -> idx_q_f16 [M, 32, 128] FP16
 // Grid: (M * 32) * 16, local 16
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -959,19 +1076,52 @@ kernel void dsa_idx_select_top512_expand(
   float lo = sub_group_reduce_min(mn);
   float hi = sub_group_reduce_max(mx);
   if (hi > lo + 1e-6f) {
-    for (int it = 0; it < 16; ++it) {
-      float mid = 0.5f * (lo + hi);
-      uint c = 0u;
+    // 16-way narrowing: 4 passes = 16^4 = 65,536x precision (saves 2 full VRAM sweeps vs 6-pass 8-way!)
+    for (int it = 0; it < 4; ++it) {
+      float step = (hi - lo) * 0.0625f;
+      float m1  = lo + step,         m2  = lo + step * 2.0f,  m3  = lo + step * 3.0f,  m4  = lo + step * 4.0f;
+      float m5  = lo + step * 5.0f,  m6  = lo + step * 6.0f,  m7  = lo + step * 7.0f,  m8  = lo + step * 8.0f;
+      float m9  = lo + step * 9.0f,  m10 = lo + step * 10.0f, m11 = lo + step * 11.0f, m12 = lo + step * 12.0f;
+      float m13 = lo + step * 13.0f, m14 = lo + step * 14.0f, m15 = lo + step * 15.0f;
+      uint c1=0u, c2=0u, c3=0u, c4=0u, c5=0u, c6=0u, c7=0u, c8=0u;
+      uint c9=0u, c10=0u, c11=0u, c12=0u, c13=0u, c14=0u, c15=0u;
       for (int p = ln * 4; p < p4_end; p += 64) {
         float4 v4 = vload4(0, sm + p);
-        c += (uint)(v4.x > mid) + (uint)(v4.y > mid) + (uint)(v4.z > mid) + (uint)(v4.w > mid);
+#define ACC_C(CK, MK) CK += (uint)(v4.x > MK) + (uint)(v4.y > MK) + (uint)(v4.z > MK) + (uint)(v4.w > MK)
+        ACC_C(c1, m1);   ACC_C(c2, m2);   ACC_C(c3, m3);   ACC_C(c4, m4);
+        ACC_C(c5, m5);   ACC_C(c6, m6);   ACC_C(c7, m7);   ACC_C(c8, m8);
+        ACC_C(c9, m9);   ACC_C(c10, m10); ACC_C(c11, m11); ACC_C(c12, m12);
+        ACC_C(c13, m13); ACC_C(c14, m14); ACC_C(c15, m15);
+#undef ACC_C
       }
       for (int p = p4_end + ln; p < n_pools; p += 16) {
-        if (sm[p] > mid) c++;
+        float v = sm[p];
+        c1 += (uint)(v > m1);   c2 += (uint)(v > m2);   c3 += (uint)(v > m3);   c4 += (uint)(v > m4);
+        c5 += (uint)(v > m5);   c6 += (uint)(v > m6);   c7 += (uint)(v > m7);   c8 += (uint)(v > m8);
+        c9 += (uint)(v > m9);   c10 += (uint)(v > m10); c11 += (uint)(v > m11); c12 += (uint)(v > m12);
+        c13 += (uint)(v > m13); c14 += (uint)(v > m14); c15 += (uint)(v > m15);
       }
-      uint tot = sub_group_reduce_add(c);
-      if (tot >= 512u) lo = mid;
-      else hi = mid;
+      uint t1  = sub_group_reduce_add(c1),  t2  = sub_group_reduce_add(c2),  t3  = sub_group_reduce_add(c3);
+      uint t4  = sub_group_reduce_add(c4),  t5  = sub_group_reduce_add(c5),  t6  = sub_group_reduce_add(c6);
+      uint t7  = sub_group_reduce_add(c7),  t8  = sub_group_reduce_add(c8),  t9  = sub_group_reduce_add(c9);
+      uint t10 = sub_group_reduce_add(c10), t11 = sub_group_reduce_add(c11), t12 = sub_group_reduce_add(c12);
+      uint t13 = sub_group_reduce_add(c13), t14 = sub_group_reduce_add(c14), t15 = sub_group_reduce_add(c15);
+      if      (t15 >= 512u) { lo = m15; }
+      else if (t14 >= 512u) { lo = m14; hi = m15; }
+      else if (t13 >= 512u) { lo = m13; hi = m14; }
+      else if (t12 >= 512u) { lo = m12; hi = m13; }
+      else if (t11 >= 512u) { lo = m11; hi = m12; }
+      else if (t10 >= 512u) { lo = m10; hi = m11; }
+      else if (t9  >= 512u) { lo = m9;  hi = m10; }
+      else if (t8  >= 512u) { lo = m8;  hi = m9;  }
+      else if (t7  >= 512u) { lo = m7;  hi = m8;  }
+      else if (t6  >= 512u) { lo = m6;  hi = m7;  }
+      else if (t5  >= 512u) { lo = m5;  hi = m6;  }
+      else if (t4  >= 512u) { lo = m4;  hi = m5;  }
+      else if (t3  >= 512u) { lo = m3;  hi = m4;  }
+      else if (t2  >= 512u) { lo = m2;  hi = m3;  }
+      else if (t1  >= 512u) { lo = m1;  hi = m2;  }
+      else                  { hi = m1; }
     }
   }
   float thresh = hi;
@@ -1016,7 +1166,8 @@ kernel void dsa_idx_select_top512_expand(
   }
 }
 
-// 4e. MLA Sparse Softmax: scores[M_slice, 64, score_stride] FP32 -> P_f16[M_slice, 64, score_stride] FP16
+// 4e. MLA Sparse Softmax (read-only scores, zero extra VRAM write!):
+//     scores[M_slice, 64, score_stride] FP32 -> P_f16[M_slice, 64, score_stride] FP16
 //     ZERO SLM! Grid: (M_slice * 64) * 16, local 16
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void mla_softmax_sparse(
@@ -1037,16 +1188,32 @@ kernel void mla_softmax_sparse(
   global const float *sm = scores + off;
   global half *pm = p_f16 + off;
 
+  int n4 = n_sel & ~3;
   float mx = -1e30f;
-  for (int j = ln; j < n_sel; j += 16) mx = fmax(mx, sm[j] * 0.0625f);
+  for (int j = ln * 4; j < n4; j += 64) {
+    float4 v = vload4(0, sm + j) * 0.0625f;
+    mx = fmax(mx, fmax(fmax(v.x, v.y), fmax(v.z, v.w)));
+  }
+  for (int j = n4 + ln; j < n_sel; j += 16) mx = fmax(mx, sm[j] * 0.0625f);
   float gmax = sub_group_reduce_max(mx);
 
+  const float scale_l2e = 0.0625f * 1.4426950408889634f;
+  const float gmax_l2e  = gmax * 1.4426950408889634f;
+
   float sum = 0.0f;
-  for (int j = ln; j < n_sel; j += 16) sum += exp(sm[j] * 0.0625f - gmax);
+  for (int j = ln * 4; j < n4; j += 64) {
+    float4 e = native_exp2(vload4(0, sm + j) * scale_l2e - gmax_l2e);
+    sum += (e.x + e.y) + (e.z + e.w);
+  }
+  for (int j = n4 + ln; j < n_sel; j += 16) sum += native_exp2(sm[j] * scale_l2e - gmax_l2e);
   float inv_sum = 1.0f / sub_group_reduce_add(sum);
 
-  for (int j = ln; j < n_pad; j += 16) {
-    if (j < n_sel) pm[j] = (half)(exp(sm[j] * 0.0625f - gmax) * inv_sum);
+  for (int j = ln * 4; j < n4; j += 64) {
+    float4 p = native_exp2(vload4(0, sm + j) * scale_l2e - gmax_l2e) * inv_sum;
+    vstore4((half4)((half)p.x, (half)p.y, (half)p.z, (half)p.w), 0, pm + j);
+  }
+  for (int j = n4 + ln; j < n_pad; j += 16) {
+    if (j < n_sel) pm[j] = (half)(native_exp2(sm[j] * scale_l2e - gmax_l2e) * inv_sum);
     else           pm[j] = (half)0.0f;
   }
 }

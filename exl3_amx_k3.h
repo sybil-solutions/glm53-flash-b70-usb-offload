@@ -7,6 +7,7 @@
 #include <dispatch/dispatch.h>
 #include <arm_neon.h>
 #include <pthread/qos.h>
+#include <sys/mman.h>
 #include <math.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -59,6 +60,8 @@ struct Exl3AmxK3Pf {
     std::vector<float>    C_u;      // [CHUNK_R * 2048] FP32 (2.0 MiB)
     std::vector<uint16_t> A_d_bf;   // [CHUNK_R * 2048] BF16 (1.0 MiB)
     std::vector<float>    Y_d;      // [CHUNK_R * 4096] FP32 (4.0 MiB)
+    std::vector<uint16_t> gate_all; // reusable large-R buffer (eliminates 31 GB page faults at 93K!)
+    std::vector<uint16_t> ad_all;   // reusable large-R buffer (freed in release_large_y()!)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     BNNSFilter gu_flt[N_M_BUCKETS + 1] = {};
@@ -83,12 +86,14 @@ struct Exl3AmxK3Pf {
   int n_workers = 6;
   std::vector<std::unique_ptr<WorkerState>> wstates;
   std::vector<std::thread> workers;
+  std::thread begin_thr;
 
-  // Use FP32 y_out for T <= 32768 (100% exact for short/ref prompts) and BF16 y_out for T > 32768
-  // (saves 768 MiB on 16 GiB Mac mini during single-pass 93.4K Layer-Major prefill!).
+  // Use FP32 y_out for T <= 32768 (100% exact for short/ref prompts) and page-aligned mmap BF16 y_out
+  // for T > 32768 (saves 768 MiB + allows ZERO-COPY Metal fused y_metal + y_amx -> pf_q4 pack!).
   bool use_bf16_y = false;
-  std::vector<float>    y_out_f32;
-  std::vector<uint16_t> y_out_bf16;
+  std::vector<float> y_out_f32;
+  uint16_t *y_out_bf16 = nullptr;
+  size_t    y_out_bf16_bytes = 0;
   std::atomic_flag row_locks[N_ROW_LOCKS];
 
   std::mutex run_mtx;
@@ -386,104 +391,116 @@ struct Exl3AmxK3Pf {
       return;
     }
 
-    // Large-R path (R_total > CHUNK_R, e.g. 93.4K prefill where R ~ 2,600):
-    // Dequantize gate ONCE, up ONCE, down ONCE! Store intermediate gate (post-FWHT*g_svh) and A_d_bf in compact BF16!
-    // Pad ad_all to a multiple of 16 rows so BNNS bucket M = ((R+15)/16)*16 never reads past the end!
-    const size_t R_pad = ((size_t)R_total + 15ULL) & ~15ULL;
-    std::vector<uint16_t> gate_all((size_t)R_total * FF);
-    std::vector<uint16_t> ad_all(R_pad * FF, 0u);
+    // Large-R path (R_total > CHUNK_R): tile in MAX_SUPER_R=2048 super-chunks so gate_all+ad_all stay
+    // strictly <= 16 MiB/worker (eliminates 2.6 GiB RAM/swap spike on skewed 93.4K prompts where R > 20,000!).
+    static constexpr int MAX_SUPER_R = 2048;
+    const size_t cap_r = (size_t)std::min(R_total, MAX_SUPER_R);
+    const size_t cap_pad = (cap_r + 15ULL) & ~15ULL;
+    if (ws.gate_all.size() < cap_r * FF) ws.gate_all.resize(cap_r * FF);
+    if (ws.ad_all.size() < cap_pad * FF) ws.ad_all.resize(cap_pad * FF);
+    auto &gate_all = ws.gate_all;
+    auto &ad_all   = ws.ad_all;
 
-    // 1. Gate projection (dequant ONCE!)
-    dequant_k3_all_bf16(g_tr, H, FF, ws.W_buf_bf.data());
-    for (int r0 = 0; r0 < R_total; r0 += CHUNK_R) {
-      int R = std::min(CHUNK_R, R_total - r0);
-      int bkt = (R + 15) / 16;
-      const std::pair<uint32_t, float> *rp = pairs + r0;
-      for (int r = 0; r < R; ++r) {
-        const __fp16 *xp = (const __fp16 *)(x_f16 + (size_t)rp[r].first * H);
-        uint16_t *dst = ws.A_g_bf.data() + (size_t)r * H;
-        for (int blk = 0; blk < 32; ++blk) {
-          int base = blk * 128;
-          for (int i = 0; i < 128; i += 4)
-            vst1q_f32(tmp + i, vcvt_f32_f16(vmul_f16(vld1_f16(xp + base + i), vld1_f16(g_suh + base + i))));
-          fwht128_neon(tmp);
-          for (int i = 0; i < 128; i += 4)
-            vst1_u16(dst + base + i, f32_to_bf16_x4(vmulq_f32(vld1q_f32(tmp + i), vrs)));
-        }
+    for (int sr0 = 0; sr0 < R_total; sr0 += MAX_SUPER_R) {
+      const int SR = std::min(MAX_SUPER_R, R_total - sr0);
+      const size_t SR_pad = ((size_t)SR + 15ULL) & ~15ULL;
+      if (SR_pad > (size_t)SR) {
+        memset(ad_all.data() + (size_t)SR * FF, 0, (SR_pad - (size_t)SR) * FF * sizeof(uint16_t));
       }
+      const std::pair<uint32_t, float> *spairs = pairs + sr0;
+
+      // 1. Gate projection (dequant ONCE per super-chunk!)
+      dequant_k3_all_bf16(g_tr, H, FF, ws.W_buf_bf.data());
+      for (int r0 = 0; r0 < SR; r0 += CHUNK_R) {
+        int R = std::min(CHUNK_R, SR - r0);
+        int bkt = (R + 15) / 16;
+        const std::pair<uint32_t, float> *rp = spairs + r0;
+        for (int r = 0; r < R; ++r) {
+          const __fp16 *xp = (const __fp16 *)(x_f16 + (size_t)rp[r].first * H);
+          uint16_t *dst = ws.A_g_bf.data() + (size_t)r * H;
+          for (int blk = 0; blk < 32; ++blk) {
+            int base = blk * 128;
+            for (int i = 0; i < 128; i += 4)
+              vst1q_f32(tmp + i, vcvt_f32_f16(vmul_f16(vld1_f16(xp + base + i), vld1_f16(g_suh + base + i))));
+            fwht128_neon(tmp);
+            for (int i = 0; i < 128; i += 4)
+              vst1_u16(dst + base + i, f32_to_bf16_x4(vmulq_f32(vld1q_f32(tmp + i), vrs)));
+          }
+        }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-      BNNSFilterApplyTwoInput(ws.gu_flt[bkt], ws.A_g_bf.data(), ws.W_buf_bf.data(), ws.C_g.data());
+        BNNSFilterApplyTwoInput(ws.gu_flt[bkt], ws.A_g_bf.data(), ws.W_buf_bf.data(), ws.C_g.data());
 #pragma clang diagnostic pop
-      for (int r = 0; r < R; ++r) {
-        float *gp = ws.C_g.data() + (size_t)r * FF;
-        uint16_t *gdst = gate_all.data() + (size_t)(r0 + r) * FF;
-        for (int blk = 0; blk < 16; ++blk) {
-          int base = blk * 128;
-          fwht128_neon(gp + base);
-          for (int i = 0; i < 128; i += 4) {
-            float32x4_t gv = vmulq_f32(vmulq_f32(vld1q_f32(gp + base + i), vinv), vcvt_f32_f16(vld1_f16(g_svh + base + i)));
-            gv = vminq_f32(gv, vlim_p);
-            vst1_u16(gdst + base + i, f32_to_bf16_x4(fast_silu_x4(gv)));
+        for (int r = 0; r < R; ++r) {
+          float *gp = ws.C_g.data() + (size_t)r * FF;
+          uint16_t *gdst = gate_all.data() + (size_t)(r0 + r) * FF;
+          for (int blk = 0; blk < 16; ++blk) {
+            int base = blk * 128;
+            fwht128_neon(gp + base);
+            for (int i = 0; i < 128; i += 4) {
+              float32x4_t gv = vmulq_f32(vmulq_f32(vld1q_f32(gp + base + i), vinv), vcvt_f32_f16(vld1_f16(g_svh + base + i)));
+              gv = vminq_f32(gv, vlim_p);
+              vst1_u16(gdst + base + i, f32_to_bf16_x4(fast_silu_x4(gv)));
+            }
           }
         }
       }
-    }
 
-    // 2. Up projection + fused SwiGLU clamp + Down Hadamard (dequant up ONCE!)
-    dequant_k3_all_bf16(u_tr, H, FF, ws.W_buf_bf.data());
-    for (int r0 = 0; r0 < R_total; r0 += CHUNK_R) {
-      int R = std::min(CHUNK_R, R_total - r0);
-      int bkt = (R + 15) / 16;
-      const std::pair<uint32_t, float> *rp = pairs + r0;
-      for (int r = 0; r < R; ++r) {
-        const __fp16 *xp = (const __fp16 *)(x_f16 + (size_t)rp[r].first * H);
-        uint16_t *dst = ws.A_g_bf.data() + (size_t)r * H;
-        for (int blk = 0; blk < 32; ++blk) {
-          int base = blk * 128;
-          for (int i = 0; i < 128; i += 4)
-            vst1q_f32(tmp + i, vcvt_f32_f16(vmul_f16(vld1_f16(xp + base + i), vld1_f16(u_suh + base + i))));
-          fwht128_neon(tmp);
-          for (int i = 0; i < 128; i += 4)
-            vst1_u16(dst + base + i, f32_to_bf16_x4(vmulq_f32(vld1q_f32(tmp + i), vrs)));
-        }
-      }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-      BNNSFilterApplyTwoInput(ws.gu_flt[bkt], ws.A_g_bf.data(), ws.W_buf_bf.data(), ws.C_u.data());
-#pragma clang diagnostic pop
-      for (int r = 0; r < R; ++r) {
-        float *up = ws.C_u.data() + (size_t)r * FF;
-        const uint16_t *sg_bf = gate_all.data() + (size_t)(r0 + r) * FF;
-        uint16_t *dp_bf = ad_all.data() + (size_t)(r0 + r) * FF;
-        for (int blk = 0; blk < 16; ++blk) {
-          int base = blk * 128;
-          fwht128_neon(up + base);
-          for (int i = 0; i < 128; i += 4) {
-            float32x4_t sg = bf16_to_f32_x4(vld1_u16(sg_bf + base + i));
-            float32x4_t uv = vmulq_f32(vmulq_f32(vld1q_f32(up + base + i), vinv), vcvt_f32_f16(vld1_f16(u_svh + base + i)));
-            uv = vmaxq_f32(vminq_f32(uv, vlim_p), vlim_n);
-            float32x4_t ds = vcvt_f32_f16(vld1_f16(d_suh + base + i));
-            vst1q_f32(tmp + i, vmulq_f32(vmulq_f32(sg, uv), ds));
+      // 2. Up projection + fused SwiGLU clamp + Down Hadamard (dequant up ONCE per super-chunk!)
+      dequant_k3_all_bf16(u_tr, H, FF, ws.W_buf_bf.data());
+      for (int r0 = 0; r0 < SR; r0 += CHUNK_R) {
+        int R = std::min(CHUNK_R, SR - r0);
+        int bkt = (R + 15) / 16;
+        const std::pair<uint32_t, float> *rp = spairs + r0;
+        for (int r = 0; r < R; ++r) {
+          const __fp16 *xp = (const __fp16 *)(x_f16 + (size_t)rp[r].first * H);
+          uint16_t *dst = ws.A_g_bf.data() + (size_t)r * H;
+          for (int blk = 0; blk < 32; ++blk) {
+            int base = blk * 128;
+            for (int i = 0; i < 128; i += 4)
+              vst1q_f32(tmp + i, vcvt_f32_f16(vmul_f16(vld1_f16(xp + base + i), vld1_f16(u_suh + base + i))));
+            fwht128_neon(tmp);
+            for (int i = 0; i < 128; i += 4)
+              vst1_u16(dst + base + i, f32_to_bf16_x4(vmulq_f32(vld1q_f32(tmp + i), vrs)));
           }
-          fwht128_neon(tmp);
-          for (int i = 0; i < 128; i += 4)
-            vst1_u16(dp_bf + base + i, f32_to_bf16_x4(vmulq_f32(vld1q_f32(tmp + i), vrs)));
         }
-      }
-    }
-
-    // 3. Down projection (dequant down ONCE!)
-    dequant_k3_all_bf16(d_tr, FF, H, ws.W_buf_bf.data());
-    for (int r0 = 0; r0 < R_total; r0 += CHUNK_R) {
-      int R = std::min(CHUNK_R, R_total - r0);
-      int bkt = (R + 15) / 16;
-      const std::pair<uint32_t, float> *rp = pairs + r0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-      BNNSFilterApplyTwoInput(ws.dn_flt[bkt], ad_all.data() + (size_t)r0 * FF, ws.W_buf_bf.data(), ws.Y_d.data());
+        BNNSFilterApplyTwoInput(ws.gu_flt[bkt], ws.A_g_bf.data(), ws.W_buf_bf.data(), ws.C_u.data());
 #pragma clang diagnostic pop
-      accum_output_rows(ws.Y_d.data(), rp, R, d_svh);
+        for (int r = 0; r < R; ++r) {
+          float *up = ws.C_u.data() + (size_t)r * FF;
+          const uint16_t *sg_bf = gate_all.data() + (size_t)(r0 + r) * FF;
+          uint16_t *dp_bf = ad_all.data() + (size_t)(r0 + r) * FF;
+          for (int blk = 0; blk < 16; ++blk) {
+            int base = blk * 128;
+            fwht128_neon(up + base);
+            for (int i = 0; i < 128; i += 4) {
+              float32x4_t sg = bf16_to_f32_x4(vld1_u16(sg_bf + base + i));
+              float32x4_t uv = vmulq_f32(vmulq_f32(vld1q_f32(up + base + i), vinv), vcvt_f32_f16(vld1_f16(u_svh + base + i)));
+              uv = vmaxq_f32(vminq_f32(uv, vlim_p), vlim_n);
+              float32x4_t ds = vcvt_f32_f16(vld1_f16(d_suh + base + i));
+              vst1q_f32(tmp + i, vmulq_f32(vmulq_f32(sg, uv), ds));
+            }
+            fwht128_neon(tmp);
+            for (int i = 0; i < 128; i += 4)
+              vst1_u16(dp_bf + base + i, f32_to_bf16_x4(vmulq_f32(vld1q_f32(tmp + i), vrs)));
+          }
+        }
+      }
+
+      // 3. Down projection (dequant down ONCE per super-chunk!)
+      dequant_k3_all_bf16(d_tr, FF, H, ws.W_buf_bf.data());
+      for (int r0 = 0; r0 < SR; r0 += CHUNK_R) {
+        int R = std::min(CHUNK_R, SR - r0);
+        int bkt = (R + 15) / 16;
+        const std::pair<uint32_t, float> *rp = spairs + r0;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        BNNSFilterApplyTwoInput(ws.dn_flt[bkt], ad_all.data() + (size_t)r0 * FF, ws.W_buf_bf.data(), ws.Y_d.data());
+#pragma clang diagnostic pop
+        accum_output_rows(ws.Y_d.data(), rp, R, d_svh);
+      }
     }
   }
 
@@ -493,22 +510,22 @@ struct Exl3AmxK3Pf {
       float *yp = Y_d + (size_t)r * H;
       float32x4_t vinvw = vdupq_n_f32(INV_H * rp[r].second);
       for (int blk = 0; blk < 32; ++blk) fwht128_neon(yp + blk * 128);
+      for (int i = 0; i < H; i += 4) {
+        float32x4_t sv = vcvt_f32_f16(vld1_f16(d_svh + i));
+        vst1q_f32(yp + i, vmulq_f32(vmulq_f32(vld1q_f32(yp + i), vinvw), sv));
+      }
       auto &lk = row_locks[(tok >> 6) & (N_ROW_LOCKS - 1)];
       while (lk.test_and_set(std::memory_order_acquire)) {}
       if (!use_bf16_y) {
         float *dst = y_out_f32.data() + (size_t)tok * H;
         for (int i = 0; i < H; i += 4) {
-          float32x4_t sv = vcvt_f32_f16(vld1_f16(d_svh + i));
-          float32x4_t v  = vmulq_f32(vmulq_f32(vld1q_f32(yp + i), vinvw), sv);
-          vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), v));
+          vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(yp + i)));
         }
       } else {
-        uint16_t *dst = y_out_bf16.data() + (size_t)tok * H;
+        uint16_t *dst = y_out_bf16 + (size_t)tok * H;
         for (int i = 0; i < H; i += 4) {
-          float32x4_t sv = vcvt_f32_f16(vld1_f16(d_svh + i));
-          float32x4_t v  = vmulq_f32(vmulq_f32(vld1q_f32(yp + i), vinvw), sv);
           float32x4_t cur = bf16_to_f32_x4(vld1_u16(dst + i));
-          vst1_u16(dst + i, f32_to_bf16_x4(vaddq_f32(cur, v)));
+          vst1_u16(dst + i, f32_to_bf16_x4(vaddq_f32(cur, vld1q_f32(yp + i))));
         }
       }
       lk.clear(std::memory_order_release);
@@ -562,7 +579,7 @@ struct Exl3AmxK3Pf {
     }
   }
 
-  void init(int n_w = 6) {
+  void init(int n_w = 8) {
     n_workers = std::clamp(n_w, 1, 10);
     for (int i = 0; i < N_ROW_LOCKS; ++i) row_locks[i].clear();
     wstates.resize((size_t)n_workers);
@@ -597,10 +614,24 @@ struct Exl3AmxK3Pf {
     for (int w = 0; w < n_workers; ++w) workers.emplace_back(&Exl3AmxK3Pf::worker_loop, this, w);
   }
 
+  void wait_begin() {
+    if (begin_thr.joinable()) begin_thr.join();
+  }
+
+  void begin_layer_async(int T) {
+    wait_begin();
+    begin_thr = std::thread([this, T]() { this->begin_layer_impl(T); });
+  }
+
   void begin_layer(int T) {
+    wait_begin();
+    begin_layer_impl(T);
+  }
+
+  void begin_layer_impl(int T) {
     use_bf16_y = (T > 32768);
     const size_t tot = (size_t)T * H;
-    const size_t n_blk = 4;
+    const size_t n_blk = 8;
     if (!use_bf16_y) {
       if (y_out_f32.size() < tot) y_out_f32.resize(tot);
       float *base = y_out_f32.data();
@@ -610,8 +641,15 @@ struct Exl3AmxK3Pf {
         memset(base + i0, 0, (i1 - i0) * sizeof(float));
       });
     } else {
-      if (y_out_bf16.size() < tot) y_out_bf16.resize(tot);
-      uint16_t *base = y_out_bf16.data();
+      size_t need_b = ((tot * sizeof(uint16_t)) + 16383ULL) & ~16383ULL;
+      if (y_out_bf16_bytes < need_b) {
+        if (y_out_bf16) { munmap(y_out_bf16, y_out_bf16_bytes); y_out_bf16 = nullptr; y_out_bf16_bytes = 0; }
+        void *p = mmap(nullptr, need_b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) { exit(1); }
+        y_out_bf16 = (uint16_t *)p;
+        y_out_bf16_bytes = need_b;
+      }
+      uint16_t *base = y_out_bf16;
       dispatch_apply(n_blk, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t bi) {
         size_t i0 = (tot * bi) / n_blk;
         size_t i1 = (tot * (bi + 1)) / n_blk;
@@ -621,7 +659,11 @@ struct Exl3AmxK3Pf {
     last_ms = 0.0;
   }
 
+  void  *bf16_ptr()   const { return (void *)y_out_bf16; }
+  size_t bf16_bytes() const { return y_out_bf16_bytes; }
+
   void submit_async(const uint16_t *x_f16, std::vector<BatchJob> &&jobs, int tag = -1) {
+    wait_begin();
     if (jobs.empty()) return;
     if (jobs.size() > 1) {
       std::sort(jobs.begin(), jobs.end(), [](const BatchJob &a, const BatchJob &c) { return a.R > c.R; });
@@ -646,12 +688,13 @@ struct Exl3AmxK3Pf {
   }
 
   void wait() {
+    wait_begin();
     std::unique_lock<std::mutex> lk(run_mtx);
     run_done_cv.wait(lk, [&]() { return pending_q.empty() && active_workers == 0; });
   }
 
   void add_into(float *y_metal, int T) {
-    const size_t n_blk = 4;
+    const size_t n_blk = 8;
     if (!use_bf16_y) {
       const float *src_base = y_out_f32.data();
       dispatch_apply(n_blk, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t bi) {
@@ -664,8 +707,8 @@ struct Exl3AmxK3Pf {
             vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(src + i)));
         }
       });
-    } else {
-      const uint16_t *src_base = y_out_bf16.data();
+    } else if (y_out_bf16) {
+      const uint16_t *src_base = y_out_bf16;
       dispatch_apply(n_blk, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t bi) {
         int t0 = (int)(((size_t)T * bi) / n_blk);
         int t1 = (int)(((size_t)T * (bi + 1)) / n_blk);
@@ -679,10 +722,10 @@ struct Exl3AmxK3Pf {
     }
   }
 
-  // Release prefill scratch buffers so decode stays super lean on 16 GiB RAM (reclaims 162+ MiB!)
+  // Release prefill scratch buffers so decode stays super lean on 16 GiB RAM (reclaims 928+ MiB!)
   void release_large_y() {
     wait();
-    if (!y_out_bf16.empty()) { std::vector<uint16_t>().swap(y_out_bf16); }
+    if (y_out_bf16) { munmap(y_out_bf16, y_out_bf16_bytes); y_out_bf16 = nullptr; y_out_bf16_bytes = 0; }
     if (y_out_f32.size() > 2048ULL * H) { std::vector<float>().swap(y_out_f32); }
     for (auto &wsp : wstates) {
       if (!wsp) continue;
@@ -692,11 +735,14 @@ struct Exl3AmxK3Pf {
       std::vector<float>().swap(wsp->C_u);
       std::vector<uint16_t>().swap(wsp->A_d_bf);
       std::vector<float>().swap(wsp->Y_d);
+      std::vector<uint16_t>().swap(wsp->gate_all);
+      std::vector<uint16_t>().swap(wsp->ad_all);
     }
   }
 
   void destroy() {
     wait();
+    if (y_out_bf16) { munmap(y_out_bf16, y_out_bf16_bytes); y_out_bf16 = nullptr; y_out_bf16_bytes = 0; }
     {
       std::lock_guard<std::mutex> lk(run_mtx);
       stop_flag = true;

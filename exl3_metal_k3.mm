@@ -600,7 +600,55 @@ kernel void pf_pack_f32_to_q4(
   if ((lid & 1u) == 0u) gptr[2u + (lid >> 1)] = uchar((q & 15u) | ((q_odd & 15u) << 4));
 }
 
-// Rotate inputs per prefill pair row: Grid (32, R, 2), TG 32. A [2, cap, 4096] fp16.
+// Fused (y_metal_f32 + y_amx_bf16) -> xport4 pack: eliminates 128 GB/93K of redundant CPU add_into traffic!
+// Grid: (128, n_tok, 1), TG: (32, 1, 1)
+kernel void pf_pack_add_bf16_to_q4(
+    device const float  *y_in   [[buffer(0)]],
+    device const ushort *y_amx  [[buffer(1)]],
+    device uchar        *q4_out [[buffer(2)]],
+    uint2 tg  [[threadgroup_position_in_grid]],
+    uint  lid [[thread_index_in_threadgroup]])
+{
+  uint grp = tg.x;
+  uint tok = tg.y;
+  ulong idx = (ulong)tok * H + grp * 32u + lid;
+  float v = y_in[idx] + as_type<float>((uint)y_amx[idx] << 16);
+  float amax = simd_max(fabs(v));
+  half sc = (amax > 1e-12f) ? half(amax / 7.0f) : half(0.0f);
+  float inv = (float(sc) > 0.0f) ? (1.0f / float(sc)) : 0.0f;
+  uint q = uint(clamp(int(rint(v * inv)), -7, 7) + 8);
+  uint q_odd = simd_shuffle_xor(q, ushort(1u));
+  device uchar *gptr = q4_out + ((ulong)tok * 128ul + (ulong)grp) * 18ul;
+  if (lid == 0u) *(device half *)gptr = sc;
+  if ((lid & 1u) == 0u) gptr[2u + (lid >> 1)] = uchar((q & 15u) | ((q_odd & 15u) << 4));
+}
+
+// Compact Touched-Only Fused Pack: packs ONLY touched rows tok = tok_idx[i] (optionally + y_amx_bf16) -> q4_out[i]!
+// Grid: (128, n_touched, 1), TG: (32, 1, 1)
+kernel void pf_pack_idx_to_q4(
+    device const float  *y_in    [[buffer(0)]],
+    device const ushort *y_amx   [[buffer(1)]],
+    device const uint   *tok_idx [[buffer(2)]],
+    device uchar        *q4_out  [[buffer(3)]],
+    constant uint       &has_amx [[buffer(4)]],
+    uint2 tg  [[threadgroup_position_in_grid]],
+    uint  lid [[thread_index_in_threadgroup]])
+{
+  uint grp = tg.x;
+  uint i   = tg.y;
+  uint tok = tok_idx[i];
+  ulong idx = (ulong)tok * H + grp * 32u + lid;
+  float v = y_in[idx];
+  if (has_amx) v += as_type<float>((uint)y_amx[idx] << 16);
+  float amax = simd_max(fabs(v));
+  half sc = (amax > 1e-12f) ? half(amax / 7.0f) : half(0.0f);
+  float inv = (float(sc) > 0.0f) ? (1.0f / float(sc)) : 0.0f;
+  uint q = uint(clamp(int(rint(v * inv)), -7, 7) + 8);
+  uint q_odd = simd_shuffle_xor(q, ushort(1u));
+  device uchar *gptr = q4_out + ((ulong)i * 128ul + (ulong)grp) * 18ul;
+  if (lid == 0u) *(device half *)gptr = sc;
+  if ((lid & 1u) == 0u) gptr[2u + (lid >> 1)] = uchar((q & 15u) | ((q_odd & 15u) << 4));
+}
 kernel void pf_rot_in_h(
     device const half   *x           [[buffer(0)]],
     device const PfUnit *units       [[buffer(1)]],
@@ -687,7 +735,7 @@ inline void gemm_body_k3_fd(device const half *A, device const uchar *trb, devic
 template <uint K, uint N>
 inline void gemm_body_k3_fd64(device const half *A, device const uchar *trb, device float *C,
                               uint r0, uint nv, uint n0, uint t, uint sg,
-                              threadgroup half *As, threadgroup half *Bs, threadgroup float *Cs) {
+                              threadgroup half *As0, threadgroup half *Bs0, threadgroup float *Cs) {
   constexpr uint NT = N / 16u;
   const uint sgm = sg >> 1, sgn = sg & 1u;
   simdgroup_float8x8 acc[4][4];
@@ -699,7 +747,12 @@ inline void gemm_body_k3_fd64(device const half *A, device const uchar *trb, dev
   const uint sh = ((dq + 1u) & 3u) * 8u;
   const uint na = nv > sgm * 32u ? min(4u, (nv - sgm * 32u + 7u) / 8u) : 0u;
   const device uint *tr = (const device uint *)trb;
-  for (uint k0 = 0; k0 < K; k0 += 32u) {
+  // Double-buffered As[2] + Bs[2] inside the EXACT same 16 KiB TGM[64*64] -> 2x fewer threadgroup_barriers!
+  threadgroup half *As_p[2] = { As0, As0 + 64u * 32u };
+  threadgroup half *Bs_p[2] = { Bs0, Bs0 + 32u * 64u };
+  auto load_tile = [&](uint k0, uint bi) {
+    threadgroup half *As = As_p[bi];
+    threadgroup half *Bs = Bs_p[bi];
     for (uint hh = 0; hh < 2u; hh++) {
       const uint ar = arow + hh * 32u;
       *(threadgroup half4 *)(As + ar * 32u + apart * 8u)      = *(device const half4 *)(A + (ulong)(r0 + ar) * K + k0 + apart * 8u);
@@ -714,10 +767,15 @@ inline void gemm_body_k3_fd64(device const half *A, device const uchar *trb, dev
       dst[(2u * dq + 0u) * 64u + 8u] = v[4]; dst[(2u * dq + 1u) * 64u + 8u] = v[5];
       dst[(2u * dq + 8u) * 64u + 8u] = v[6]; dst[(2u * dq + 9u) * 64u + 8u] = v[7];
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  };
+  load_tile(0u, 0u);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint k0 = 0; k0 < K; k0 += 32u) {
+    uint cur = (k0 >> 5) & 1u;
+    if (k0 + 32u < K) load_tile(k0 + 32u, cur ^ 1u);
     {
-      threadgroup const half *Ar = As + (sgm * 32u) * 32u;
-      threadgroup const half *Bc = Bs + sgn * 32u;
+      threadgroup const half *Ar = As_p[cur] + (sgm * 32u) * 32u;
+      threadgroup const half *Bc = Bs_p[cur] + sgn * 32u;
       switch (na) {
         case 1: pf_mma_k32_h<1, 4>(acc, Ar, Bc); break;
         case 2: pf_mma_k32_h<2, 4>(acc, Ar, Bc); break;
@@ -735,6 +793,92 @@ inline void gemm_body_k3_fd64(device const half *A, device const uchar *trb, dev
     uint r = e >> 4, c4 = e & 15u;
     if (r < nv) *(device float4 *)(C + (ulong)(r0 + r) * N + n0 + c4 * 4u) = *(threadgroup float4 *)(Cs + r * 64u + c4 * 4u);
   }
+}
+
+// 128x64 Double-Buffered 8-SG (256-thr) Fused-Decode K=3 GEMM (full 128-row tiles only -> direct simdgroup_store!):
+// 2x LESS K=3 decode ALU per FLOP (1 tile/SG instead of 2), 2x fewer weight reads, 2x fewer barriers, ZERO Cs staging!
+template <uint K, uint N>
+inline void gemm_body_k3_fd128(device const half *A, device const uchar *trb, device float *C,
+                               uint r0, uint n0, uint t, uint sg,
+                               threadgroup half *As0, threadgroup half *Bs0) {
+  constexpr uint NT = N / 16u;
+  const uint sgm = sg >> 1, sgn = sg & 1u; // sgm in 0..3 (128 rows), sgn in 0..1 (64 cols)
+  simdgroup_float8x8 acc[4][4];
+  for (uint a = 0; a < 4; a++) for (uint b = 0; b < 4; b++) acc[a][b] = simdgroup_float8x8(0.f);
+  const uint arow = t >> 1, apart = t & 1u; // 256 threads -> 128 rows x 2 halves of 16 halfs!
+  const uint lane = t & 31u, dc = lane >> 2, dq = lane & 3u;
+  const uint dh = sg >> 2, dtn = sg & 3u;   // 8 SGs -> 2 k-halves x 4 n-tiles (1 tile per SG!)
+  const ushort i_hi = ushort((dq == 0u) ? ((3u * dc + 23u) % 24u) : ((dq == 1u) ? (3u * dc) : (3u * dc + 1u)));
+  const ushort i_lo = ushort((dq == 0u) ? (3u * dc) : ((dq == 1u) ? (3u * dc + 1u) : (3u * dc + 2u)));
+  const uint sh = ((dq + 1u) & 3u) * 8u;
+  const device uint *tr = (const device uint *)trb;
+  threadgroup half *As_p[2] = { As0, As0 + 128u * 32u };
+  threadgroup half *Bs_p[2] = { Bs0, Bs0 + 32u * 64u };
+  auto load_tile = [&](uint k0, uint bi) {
+    threadgroup half *As = As_p[bi];
+    threadgroup half *Bs = Bs_p[bi];
+    device const half *ap = A + (ulong)(r0 + arow) * K + k0 + apart * 16u;
+    threadgroup half  *ad = As + arow * 32u + apart * 16u;
+    *(threadgroup half4 *)(ad + 0u)  = *(device const half4 *)(ap + 0u);
+    *(threadgroup half4 *)(ad + 4u)  = *(device const half4 *)(ap + 4u);
+    *(threadgroup half4 *)(ad + 8u)  = *(device const half4 *)(ap + 8u);
+    *(threadgroup half4 *)(ad + 12u) = *(device const half4 *)(ap + 12u);
+    half v[8];
+    decode8_k3_h(tr + ((ulong)((k0 >> 4) + dh) * NT + ((n0 >> 4) + dtn)) * 24ul, lane, i_hi, i_lo, sh, v);
+    threadgroup half *dst = Bs + (dh * 16u) * 64u + dtn * 16u + dc;
+    dst[(2u * dq + 0u) * 64u]      = v[0]; dst[(2u * dq + 1u) * 64u]      = v[1];
+    dst[(2u * dq + 8u) * 64u]      = v[2]; dst[(2u * dq + 9u) * 64u]      = v[3];
+    dst[(2u * dq + 0u) * 64u + 8u] = v[4]; dst[(2u * dq + 1u) * 64u + 8u] = v[5];
+    dst[(2u * dq + 8u) * 64u + 8u] = v[6]; dst[(2u * dq + 9u) * 64u + 8u] = v[7];
+  };
+  load_tile(0u, 0u);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint k0 = 0; k0 < K; k0 += 32u) {
+    uint cur = (k0 >> 5) & 1u;
+    if (k0 + 32u < K) load_tile(k0 + 32u, cur ^ 1u);
+    pf_mma_k32_h<4, 4>(acc, As_p[cur] + (sgm * 32u) * 32u, Bs_p[cur] + sgn * 32u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  for (uint a = 0; a < 4; a++) for (uint b = 0; b < 4; b++)
+    simdgroup_store(acc[a][b], C + (ulong)(r0 + sgm * 32u + a * 8u) * N + n0 + sgn * 32u + b * 8u, N);
+}
+
+// Single-buffered 12 KiB variant of fd128 (fits 2 TGs/core in M4 32 KiB TG mem -> A/B testable via GLM53_METAL_FD128_SB=1!)
+template <uint K, uint N>
+inline void gemm_body_k3_fd128_sb(device const half *A, device const uchar *trb, device float *C,
+                                  uint r0, uint n0, uint t, uint sg,
+                                  threadgroup half *As, threadgroup half *Bs) {
+  constexpr uint NT = N / 16u;
+  const uint sgm = sg >> 1, sgn = sg & 1u;
+  simdgroup_float8x8 acc[4][4];
+  for (uint a = 0; a < 4; a++) for (uint b = 0; b < 4; b++) acc[a][b] = simdgroup_float8x8(0.f);
+  const uint arow = t >> 1, apart = t & 1u;
+  const uint lane = t & 31u, dc = lane >> 2, dq = lane & 3u;
+  const uint dh = sg >> 2, dtn = sg & 3u;
+  const ushort i_hi = ushort((dq == 0u) ? ((3u * dc + 23u) % 24u) : ((dq == 1u) ? (3u * dc) : (3u * dc + 1u)));
+  const ushort i_lo = ushort((dq == 0u) ? (3u * dc) : ((dq == 1u) ? (3u * dc + 1u) : (3u * dc + 2u)));
+  const uint sh = ((dq + 1u) & 3u) * 8u;
+  const device uint *tr = (const device uint *)trb;
+  for (uint k0 = 0; k0 < K; k0 += 32u) {
+    device const half *ap = A + (ulong)(r0 + arow) * K + k0 + apart * 16u;
+    threadgroup half  *ad = As + arow * 32u + apart * 16u;
+    *(threadgroup half4 *)(ad + 0u)  = *(device const half4 *)(ap + 0u);
+    *(threadgroup half4 *)(ad + 4u)  = *(device const half4 *)(ap + 4u);
+    *(threadgroup half4 *)(ad + 8u)  = *(device const half4 *)(ap + 8u);
+    *(threadgroup half4 *)(ad + 12u) = *(device const half4 *)(ap + 12u);
+    half v[8];
+    decode8_k3_h(tr + ((ulong)((k0 >> 4) + dh) * NT + ((n0 >> 4) + dtn)) * 24ul, lane, i_hi, i_lo, sh, v);
+    threadgroup half *dst = Bs + (dh * 16u) * 64u + dtn * 16u + dc;
+    dst[(2u * dq + 0u) * 64u]      = v[0]; dst[(2u * dq + 1u) * 64u]      = v[1];
+    dst[(2u * dq + 8u) * 64u]      = v[2]; dst[(2u * dq + 9u) * 64u]      = v[3];
+    dst[(2u * dq + 0u) * 64u + 8u] = v[4]; dst[(2u * dq + 1u) * 64u + 8u] = v[5];
+    dst[(2u * dq + 8u) * 64u + 8u] = v[6]; dst[(2u * dq + 9u) * 64u + 8u] = v[7];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    pf_mma_k32_h<4, 4>(acc, As + (sgm * 32u) * 32u, Bs + sgn * 32u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  for (uint a = 0; a < 4; a++) for (uint b = 0; b < 4; b++)
+    simdgroup_store(acc[a][b], C + (ulong)(r0 + sgm * 32u + a * 8u) * N + n0 + sgn * 32u + b * 8u, N);
 }
 
 kernel void pf_gemm_gu_fd(
@@ -768,11 +912,47 @@ kernel void pf_gemm_gu_fd64(
 {
   threadgroup float TGM[64 * 64];
   threadgroup half *As = (threadgroup half *)TGM;
-  threadgroup half *Bs = As + 64 * 32;
+  threadgroup half *Bs = As + 2 * 64 * 32;
   const PfTile T = tiles[tg.y];
   const uint proj = tg.z;
   gemm_body_k3_fd64<H, FF>(A + (ulong)proj * p.cap * H, units[T.u].tr + (proj ? O_UTR : O_GTR),
                            C + (ulong)proj * p.cap * FF, T.r0, T.nv, tg.x * 64u, t, sg, As, Bs, TGM);
+}
+
+kernel void pf_gemm_gu_fd128(
+    device const half   *A     [[buffer(0)]],
+    device float        *C     [[buffer(1)]],
+    device const PfTile *tiles [[buffer(2)]],
+    constant PfParams   &p     [[buffer(3)]],
+    device const PfUnit *units [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint  t  [[thread_index_in_threadgroup]],
+    uint  sg [[simdgroup_index_in_threadgroup]])
+{
+  threadgroup half As[2 * 128 * 32];
+  threadgroup half Bs[2 * 32 * 64];
+  const PfTile T = tiles[tg.y];
+  const uint proj = tg.z;
+  gemm_body_k3_fd128<H, FF>(A + (ulong)proj * p.cap * H, units[T.u].tr + (proj ? O_UTR : O_GTR),
+                            C + (ulong)proj * p.cap * FF, T.r0, tg.x * 64u, t, sg, As, Bs);
+}
+
+kernel void pf_gemm_gu_fd128_sb(
+    device const half   *A     [[buffer(0)]],
+    device float        *C     [[buffer(1)]],
+    device const PfTile *tiles [[buffer(2)]],
+    constant PfParams   &p     [[buffer(3)]],
+    device const PfUnit *units [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint  t  [[thread_index_in_threadgroup]],
+    uint  sg [[simdgroup_index_in_threadgroup]])
+{
+  threadgroup half As[128 * 32];
+  threadgroup half Bs[32 * 64];
+  const PfTile T = tiles[tg.y];
+  const uint proj = tg.z;
+  gemm_body_k3_fd128_sb<H, FF>(A + (ulong)proj * p.cap * H, units[T.u].tr + (proj ? O_UTR : O_GTR),
+                               C + (ulong)proj * p.cap * FF, T.r0, tg.x * 64u, t, sg, As, Bs);
 }
 
 kernel void pf_gemm_d_fd(
@@ -802,9 +982,39 @@ kernel void pf_gemm_d_fd64(
 {
   threadgroup float TGM[64 * 64];
   threadgroup half *As = (threadgroup half *)TGM;
-  threadgroup half *Bs = As + 64 * 32;
+  threadgroup half *Bs = As + 2 * 64 * 32;
   const PfTile T = tiles[tg.y];
   gemm_body_k3_fd64<FF, H>(A, units[T.u].tr + O_DTR, C, T.r0, T.nv, tg.x * 64u, t, sg, As, Bs, TGM);
+}
+
+kernel void pf_gemm_d_fd128(
+    device const half   *A     [[buffer(0)]],
+    device float        *C     [[buffer(1)]],
+    device const PfTile *tiles [[buffer(2)]],
+    device const PfUnit *units [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint  t  [[thread_index_in_threadgroup]],
+    uint  sg [[simdgroup_index_in_threadgroup]])
+{
+  threadgroup half As[2 * 128 * 32];
+  threadgroup half Bs[2 * 32 * 64];
+  const PfTile T = tiles[tg.y];
+  gemm_body_k3_fd128<FF, H>(A, units[T.u].tr + O_DTR, C, T.r0, tg.x * 64u, t, sg, As, Bs);
+}
+
+kernel void pf_gemm_d_fd128_sb(
+    device const half   *A     [[buffer(0)]],
+    device float        *C     [[buffer(1)]],
+    device const PfTile *tiles [[buffer(2)]],
+    device const PfUnit *units [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint  t  [[thread_index_in_threadgroup]],
+    uint  sg [[simdgroup_index_in_threadgroup]])
+{
+  threadgroup half As[128 * 32];
+  threadgroup half Bs[32 * 64];
+  const PfTile T = tiles[tg.y];
+  gemm_body_k3_fd128_sb<FF, H>(A, units[T.u].tr + O_DTR, C, T.r0, tg.x * 64u, t, sg, As, Bs);
 }
 
 // Grid: (16, R, 1), TG 32 (EXACT swiglu_limit=10.0 clamp!)
@@ -884,7 +1094,7 @@ struct Exl3MetalK3 {
   id<MTLCommandQueue> queue;
   id<MTLCommandQueue> ka_queue;
   id<MTLComputePipelineState> p_had_gu, p_gu_sk_c1, p_gu_sk_cm, p_swiglu, p_dn_sk_c1, p_dn_sk_cm, p_dn_comb, p_ka;
-  id<MTLComputePipelineState> p_pf_unq4, p_pf_pkq4, p_pf_rot, p_pf_gu32, p_pf_gu64, p_pf_mid, p_pf_d32, p_pf_d64, p_pf_comb;
+  id<MTLComputePipelineState> p_pf_unq4, p_pf_pkq4, p_pf_pkq4_bf16, p_pf_pkq4_idx, p_pf_rot, p_pf_gu32, p_pf_gu64, p_pf_gu128, p_pf_mid, p_pf_d32, p_pf_d64, p_pf_d128, p_pf_comb;
 
   id<MTLBuffer> scales_buf;
   uintptr_t scales_base, scales_end;
@@ -905,10 +1115,17 @@ struct Exl3MetalK3 {
   int pf_cur_ntok = 0;
   id<MTLBuffer> pf_A, pf_C, pf_Z, pf_Yd;
   size_t pf_row_cap = 0;
-  id<MTLBuffer> pf_tbl[2];
-  size_t pf_tbl_cap[2] = {0, 0};
+  id<MTLBuffer> pf_tbl[4];
+  size_t pf_tbl_cap[4] = {0, 0, 0, 0};
   id<MTLCommandBuffer> pf_begin_cb = nil;
-  id<MTLCommandBuffer> pf_cb[2] = {nil, nil};
+  id<MTLCommandBuffer> pf_cb[4] = {nil, nil, nil, nil};
+  id<MTLCommandBuffer> pf_pack_cb[2] = {nil, nil};
+  std::vector<int32_t> pf_row_slot;
+  id<MTLBuffer> pf_amx_bf16 = nil;
+  uintptr_t pf_amx_ptr = 0;
+  size_t pf_amx_bytes = 0;
+  id<MTLBuffer> pf_idx_buf = nil;
+  size_t pf_idx_cap = 0;
 
   id<MTLCommandBuffer> inflight_cb;
   int inflight_m;
@@ -963,19 +1180,25 @@ Exl3MetalK3 *exl3m_k3_create(void *scales_ptr, size_t scales_bytes,
     ctx->p_dn_sk_cm = mk("k3_down_splitk_cm");
     ctx->p_dn_comb  = mk("k3_down_combine");
     ctx->p_ka       = mk("m4_keepawake_ping");
+    const char *sb_env = getenv("GLM53_METAL_FD128_SB");
+    int use_fd128_sb = (sb_env && atoi(sb_env) != 0) ? 1 : 0;
     ctx->p_pf_unq4  = mk("pf_unpack_q4_to_h");
     ctx->p_pf_pkq4  = mk("pf_pack_f32_to_q4");
+    ctx->p_pf_pkq4_bf16 = mk("pf_pack_add_bf16_to_q4");
+    ctx->p_pf_pkq4_idx  = mk("pf_pack_idx_to_q4");
     ctx->p_pf_rot   = mk("pf_rot_in_h");
     ctx->p_pf_gu32  = mk("pf_gemm_gu_fd");
     ctx->p_pf_gu64  = mk("pf_gemm_gu_fd64");
+    ctx->p_pf_gu128 = mk(use_fd128_sb ? "pf_gemm_gu_fd128_sb" : "pf_gemm_gu_fd128");
     ctx->p_pf_mid   = mk("pf_mid");
     ctx->p_pf_d32   = mk("pf_gemm_d_fd");
     ctx->p_pf_d64   = mk("pf_gemm_d_fd64");
+    ctx->p_pf_d128  = mk(use_fd128_sb ? "pf_gemm_d_fd128_sb" : "pf_gemm_d_fd128");
     ctx->p_pf_comb  = mk("pf_comb");
     if (!ctx->p_had_gu || !ctx->p_gu_sk_c1 || !ctx->p_gu_sk_cm || !ctx->p_swiglu ||
         !ctx->p_dn_sk_c1 || !ctx->p_dn_sk_cm || !ctx->p_dn_comb || !ctx->p_ka ||
-        !ctx->p_pf_unq4 || !ctx->p_pf_pkq4 || !ctx->p_pf_rot || !ctx->p_pf_gu32 || !ctx->p_pf_gu64 ||
-        !ctx->p_pf_mid || !ctx->p_pf_d32 || !ctx->p_pf_d64 || !ctx->p_pf_comb) {
+        !ctx->p_pf_unq4 || !ctx->p_pf_pkq4 || !ctx->p_pf_pkq4_bf16 || !ctx->p_pf_pkq4_idx || !ctx->p_pf_rot || !ctx->p_pf_gu32 || !ctx->p_pf_gu64 || !ctx->p_pf_gu128 ||
+        !ctx->p_pf_mid || !ctx->p_pf_d32 || !ctx->p_pf_d64 || !ctx->p_pf_d128 || !ctx->p_pf_comb) {
       delete ctx; return nullptr;
     }
 
@@ -1219,8 +1442,13 @@ void exl3m_k3_destroy(Exl3MetalK3 *ctx) {
   @autoreleasepool {
     ctx->inflight_cb = nil;
     ctx->pf_begin_cb = nil;
-    ctx->pf_cb[0] = nil;
-    ctx->pf_cb[1] = nil;
+    for (int s = 0; s < 4; ++s) ctx->pf_cb[s] = nil;
+    for (int s = 0; s < 2; ++s) ctx->pf_pack_cb[s] = nil;
+    ctx->pf_amx_bf16 = nil;
+    ctx->pf_amx_ptr = 0;
+    ctx->pf_amx_bytes = 0;
+    ctx->pf_idx_buf = nil;
+    ctx->pf_idx_cap = 0;
     delete ctx;
   }
 }
@@ -1285,6 +1513,41 @@ void *exl3m_k3_pf_q4_ptr(Exl3MetalK3 *ctx) {
   return ctx->pf_q4 ? [ctx->pf_q4 contents] : nullptr;
 }
 
+int exl3m_k3_pf_zero_y_async(Exl3MetalK3 *ctx, int n_tok) {
+  if (n_tok < 1 || n_tok > 131072) return -1;
+  ctx->ka_last_ns.store(mono_ns_k3(), std::memory_order_relaxed);
+  ctx->ka_pause.store(true, std::memory_order_relaxed);
+  @autoreleasepool {
+    int erc = exl3m_k3_pf_ensure_cap(ctx, n_tok);
+    if (erc != 0) return erc;
+    ctx->pf_cur_ntok = n_tok;
+    id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    [bl fillBuffer:ctx->pf_y range:NSMakeRange(0, (size_t)n_tok * 4096ULL * 4ULL) value:0];
+    [bl endEncoding];
+    [cb commit];
+    ctx->pf_begin_cb = cb;
+    return 0;
+  }
+}
+
+int exl3m_k3_pf_unpack_q4_slice(Exl3MetalK3 *ctx, int row_start, int n_rows) {
+  if (n_rows <= 0) return 0;
+  if (row_start < 0 || row_start + n_rows > ctx->pf_cur_ntok) return -1;
+  @autoreleasepool {
+    id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+    id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+    [en setComputePipelineState:ctx->p_pf_unq4];
+    [en setBuffer:ctx->pf_q4  offset:(NSUInteger)row_start * 2304ULL atIndex:0];
+    [en setBuffer:ctx->pf_x_h offset:(NSUInteger)row_start * 8192ULL atIndex:1];
+    [en dispatchThreadgroups:MTLSizeMake(128, (NSUInteger)n_rows, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [en endEncoding];
+    [cb commit];
+    ctx->pf_begin_cb = cb;
+    return 0;
+  }
+}
+
 int exl3m_k3_pf_begin(Exl3MetalK3 *ctx, const void *x_in, int n_tok, int is_q4) {
   if (n_tok < 1 || n_tok > 131072) return -1;
   ctx->ka_last_ns.store(mono_ns_k3(), std::memory_order_relaxed);
@@ -1345,11 +1608,15 @@ void exl3m_k3_pf_release_large(Exl3MetalK3 *ctx) {
       ctx->pf_A = nil; ctx->pf_C = nil; ctx->pf_Z = nil; ctx->pf_Yd = nil;
       ctx->pf_row_cap = 0;
     }
+    ctx->pf_amx_bf16 = nil;
+    ctx->pf_amx_ptr = 0;
+    ctx->pf_amx_bytes = 0;
+    if (ctx->pf_idx_cap > 4096) { ctx->pf_idx_buf = nil; ctx->pf_idx_cap = 0; }
   }
 }
 
 int exl3m_k3_pf_wait_slot(Exl3MetalK3 *ctx, int tbl_slot, double *gpu_ms_out) {
-  if (tbl_slot < 0 || tbl_slot > 1) return -1;
+  if (tbl_slot < 0 || tbl_slot > 3) return -1;
   @autoreleasepool {
     id<MTLCommandBuffer> cb = ctx->pf_cb[tbl_slot];
     if (!cb) return 0;
@@ -1367,7 +1634,7 @@ int exl3m_k3_pf_wait_slot(Exl3MetalK3 *ctx, int tbl_slot, double *gpu_ms_out) {
 int exl3m_k3_pf_submit_batch(Exl3MetalK3 *ctx, int tbl_slot, int n_units,
                              const void *const *unit_tr_ptrs, const uint32_t *unit_exp_idx,
                              int n_pairs, const int32_t *pair_u, const int32_t *pair_row, const float *pair_w) {
-  if (tbl_slot < 0 || tbl_slot > 1 || n_units <= 0 || n_pairs <= 0) return 0;
+  if (tbl_slot < 0 || tbl_slot > 3 || n_units <= 0 || n_pairs <= 0) return 0;
   ctx->ka_last_ns.store(mono_ns_k3(), std::memory_order_relaxed);
   ctx->ka_pause.store(true, std::memory_order_relaxed);
   @autoreleasepool {
@@ -1407,25 +1674,34 @@ int exl3m_k3_pf_submit_batch(Exl3MetalK3 *ctx, int tbl_slot, int n_units,
       if (!dup) used_bufs.push_back(b);
     }
 
-    // Partition active units into super-chunks of <= 4096 rows (keeps Metal Private scratch <= 211 MiB!)
+    // Partition active units into super-chunks strictly <= CHUNK_ROWS (4096 rows -> Metal Private scratch
+    // stays strictly <= 211 MiB FOREVER, even when skewed 93.4K prompts route 40,000+ tokens to 1 expert!).
     constexpr uint32_t CHUNK_ROWS = 4096u;
-    struct Sup { size_t i0, i1; uint32_t rows; };
+    struct UnitSlice { size_t ai; uint32_t off; uint32_t nr; };
+    std::vector<UnitSlice> slices;
+    slices.reserve(active_u.size() + 16);
+    for (size_t i = 0; i < active_u.size(); ++i) {
+      uint32_t tot_nr = ucnt[active_u[i] + 1] - ucnt[active_u[i]];
+      for (uint32_t off = 0; off < tot_nr; off += CHUNK_ROWS) {
+        slices.push_back({i, off, std::min<uint32_t>(CHUNK_ROWS, tot_nr - off)});
+      }
+    }
+    struct Sup { size_t s0, s1; uint32_t rows; };
     std::vector<Sup> sups;
     {
-      size_t i0 = 0; uint32_t rows = 0;
-      for (size_t i = 0; i < active_u.size(); ++i) {
-        uint32_t nr = ucnt[active_u[i] + 1] - ucnt[active_u[i]];
-        if (i > i0 && rows + nr > CHUNK_ROWS) { sups.push_back({i0, i, rows}); i0 = i; rows = 0; }
-        rows += nr;
+      size_t s0 = 0; uint32_t rows = 0;
+      for (size_t s = 0; s < slices.size(); ++s) {
+        if (s > s0 && rows + slices[s].nr > CHUNK_ROWS) { sups.push_back({s0, s, rows}); s0 = s; rows = 0; }
+        rows += slices[s].nr;
       }
-      sups.push_back({i0, active_u.size(), rows});
+      sups.push_back({s0, slices.size(), rows});
     }
     uint32_t max_rows = 0;
     size_t tbl_need = 4096;
     for (auto &sp : sups) {
       max_rows = std::max(max_rows, sp.rows);
-      size_t G = sp.i1 - sp.i0, R = sp.rows;
-      tbl_need += 2048 + G * sizeof(PfUnitH) + R * 8 + (R / 32 + G + 2) * 32 + R * 16 + (size_t)n_tok * 4;
+      size_t G = sp.s1 - sp.s0, R = sp.rows;
+      tbl_need += 4096 + G * sizeof(PfUnitH) + R * 8 + (R / 32 + G + 2) * 48 + R * 16 + (size_t)n_tok * 4;
     }
     if (max_rows + 64 > ctx->pf_row_cap) {
       size_t rcap = max_rows + 64;
@@ -1444,16 +1720,18 @@ int exl3m_k3_pf_submit_batch(Exl3MetalK3 *ctx, int tbl_slot, int n_units,
     char *tbl = (char *)[ctx->pf_tbl[tbl_slot] contents];
     size_t toff = 0;
     auto take = [&](size_t n) { toff = (toff + 255) & ~(size_t)255; size_t o = toff; toff += n; return o; };
-    std::vector<int32_t> row_slot((size_t)n_tok, -1);
+    if (ctx->pf_row_slot.size() < (size_t)n_tok) ctx->pf_row_slot.assign((size_t)n_tok, -1);
+    auto &row_slot = ctx->pf_row_slot;
 
     id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
     id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
     for (auto &b : used_bufs) [en useResource:b usage:MTLResourceUsageRead];
     const MTLSize tg32  = MTLSizeMake(32, 1, 1);
     const MTLSize tg128 = MTLSizeMake(128, 1, 1);
+    const MTLSize tg256 = MTLSizeMake(256, 1, 1);
 
     for (auto &sp : sups) {
-      const size_t G = sp.i1 - sp.i0;
+      const size_t G = sp.s1 - sp.s0;
       const uint32_t R = sp.rows;
       size_t o_units = take(G * sizeof(PfUnitH));
       size_t o_uor   = take((size_t)R * 4);
@@ -1461,22 +1739,25 @@ int exl3m_k3_pf_submit_batch(Exl3MetalK3 *ctx, int tbl_slot, int n_units,
       size_t ntiles_max = (size_t)R / 32 + G + 2;
       size_t o_t32   = take(ntiles_max * sizeof(PfTileH));
       size_t o_t64   = take(ntiles_max * sizeof(PfTileH));
+      size_t o_t128  = take(ntiles_max * sizeof(PfTileH));
 
-      PfUnitH *U   = (PfUnitH *)(tbl + o_units);
+      PfUnitH *U    = (PfUnitH *)(tbl + o_units);
       uint32_t *uor = (uint32_t *)(tbl + o_uor);
       int32_t *src  = (int32_t *)(tbl + o_src);
       PfTileH *t32  = (PfTileH *)(tbl + o_t32);
       PfTileH *t64  = (PfTileH *)(tbl + o_t64);
-      uint32_t n32 = 0, n64 = 0, pr = 0;
+      PfTileH *t128 = (PfTileH *)(tbl + o_t128);
+      uint32_t n32 = 0, n64 = 0, n128 = 0, pr = 0;
       std::vector<float> pw(R);
       std::vector<uint32_t> prow(R);
 
       for (size_t g = 0; g < G; ++g) {
-        int u = active_u[sp.i0 + g];
-        uint32_t nr = ucnt[u + 1] - ucnt[u];
-        U[g] = { u_tr_addr[sp.i0 + g], u_sc_addr[sp.i0 + g], pr, nr };
+        const UnitSlice &sl = slices[sp.s0 + g];
+        int u = active_u[sl.ai];
+        uint32_t nr = sl.nr;
+        U[g] = { u_tr_addr[sl.ai], u_sc_addr[sl.ai], pr, nr };
         for (uint32_t i = 0; i < nr; ++i, ++pr) {
-          uint32_t p = order[ucnt[u] + i];
+          uint32_t p = order[ucnt[u] + sl.off + i];
           uor[pr] = (uint32_t)g;
           src[pr] = pair_row[p];
           pw[pr]  = pair_w[p];
@@ -1485,8 +1766,9 @@ int exl3m_k3_pf_submit_batch(Exl3MetalK3 *ctx, int tbl_slot, int n_units,
         uint32_t r = 0;
         while (r < nr) {
           uint32_t rem = nr - r;
-          if (rem > 32) { t64[n64++] = {(uint32_t)g, U[g].row0 + r, std::min<uint32_t>(64, rem), 0}; r += 64; }
-          else          { t32[n32++] = {(uint32_t)g, U[g].row0 + r, rem, 0}; r += 32; }
+          if (rem >= 128)     { t128[n128++] = {(uint32_t)g, U[g].row0 + r, 128u, 0}; r += 128; }
+          else if (rem > 32)  { t64[n64++]   = {(uint32_t)g, U[g].row0 + r, std::min<uint32_t>(64, rem), 0}; r += 64; }
+          else                { t32[n32++]   = {(uint32_t)g, U[g].row0 + r, rem, 0}; r += 32; }
         }
       }
 
@@ -1518,6 +1800,15 @@ int exl3m_k3_pf_submit_batch(Exl3MetalK3 *ctx, int tbl_slot, int n_units,
         [en setBuffer:ctx->pf_tbl[tbl_slot] offset:o_units atIndex:4];
         [en dispatchThreadgroups:MTLSizeMake(32, n64, 2) threadsPerThreadgroup:tg128];
       }
+      if (n128) {
+        [en setComputePipelineState:ctx->p_pf_gu128];
+        [en setBuffer:ctx->pf_A offset:0 atIndex:0];
+        [en setBuffer:ctx->pf_C offset:0 atIndex:1];
+        [en setBuffer:ctx->pf_tbl[tbl_slot] offset:o_t128 atIndex:2];
+        [en setBytes:&pp length:sizeof(pp) atIndex:3];
+        [en setBuffer:ctx->pf_tbl[tbl_slot] offset:o_units atIndex:4];
+        [en dispatchThreadgroups:MTLSizeMake(32, n128, 2) threadsPerThreadgroup:tg256];
+      }
 
       [en setComputePipelineState:ctx->p_pf_mid];
       [en setBuffer:ctx->pf_tbl[tbl_slot] offset:o_units atIndex:0];
@@ -1542,6 +1833,14 @@ int exl3m_k3_pf_submit_batch(Exl3MetalK3 *ctx, int tbl_slot, int n_units,
         [en setBuffer:ctx->pf_tbl[tbl_slot] offset:o_t64 atIndex:2];
         [en setBuffer:ctx->pf_tbl[tbl_slot] offset:o_units atIndex:3];
         [en dispatchThreadgroups:MTLSizeMake(64, n64, 1) threadsPerThreadgroup:tg128];
+      }
+      if (n128) {
+        [en setComputePipelineState:ctx->p_pf_d128];
+        [en setBuffer:ctx->pf_Z offset:0 atIndex:0];
+        [en setBuffer:ctx->pf_Yd offset:0 atIndex:1];
+        [en setBuffer:ctx->pf_tbl[tbl_slot] offset:o_t128 atIndex:2];
+        [en setBuffer:ctx->pf_tbl[tbl_slot] offset:o_units atIndex:3];
+        [en dispatchThreadgroups:MTLSizeMake(64, n128, 1) threadsPerThreadgroup:tg256];
       }
 
       size_t o_touched = take((size_t)R * 4);
@@ -1591,7 +1890,7 @@ int exl3m_k3_pf_wait_compute(Exl3MetalK3 *ctx, double *gpu_ms_out) {
       [cb waitUntilCompleted];
       gms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
     }
-    for (int s = 0; s < 2; ++s) {
+    for (int s = 0; s < 4; ++s) {
       if (ctx->pf_cb[s]) {
         id<MTLCommandBuffer> cb = ctx->pf_cb[s]; ctx->pf_cb[s] = nil;
         [cb waitUntilCompleted];
@@ -1629,6 +1928,141 @@ int exl3m_k3_pf_pack_out(Exl3MetalK3 *ctx, void *y_out, int is_q4, double *gpu_m
     ctx->ka_last_ns.store(mono_ns_k3(), std::memory_order_relaxed);
     ctx->ka_pause.store(false, std::memory_order_relaxed);
     if (gpu_ms_out) *gpu_ms_out += gms;
+    return 0;
+  }
+}
+
+int exl3m_k3_pf_pack_add_bf16(Exl3MetalK3 *ctx, void *amx_bf16, size_t amx_bytes, double *gpu_ms_out) {
+  if (!amx_bf16 || amx_bytes == 0) return exl3m_k3_pf_pack_out(ctx, nullptr, 1, gpu_ms_out);
+  @autoreleasepool {
+    if (ctx->pf_amx_ptr != (uintptr_t)amx_bf16 || ctx->pf_amx_bytes != amx_bytes) {
+      ctx->pf_amx_bf16 = [ctx->device newBufferWithBytesNoCopy:amx_bf16 length:amx_bytes
+                                                       options:MTLResourceStorageModeShared deallocator:nil];
+      if (!ctx->pf_amx_bf16) {
+        fprintf(stderr, "exl3m_k3_pf_pack_add_bf16: NoCopy wrap failed (%zu B)\n", amx_bytes);
+        return -1;
+      }
+      ctx->pf_amx_ptr = (uintptr_t)amx_bf16;
+      ctx->pf_amx_bytes = amx_bytes;
+    }
+    const int n_tok = ctx->pf_cur_ntok;
+    id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+    id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+    [en setComputePipelineState:ctx->p_pf_pkq4_bf16];
+    [en setBuffer:ctx->pf_y        offset:0 atIndex:0];
+    [en setBuffer:ctx->pf_amx_bf16 offset:0 atIndex:1];
+    [en setBuffer:ctx->pf_q4       offset:0 atIndex:2];
+    [en dispatchThreadgroups:MTLSizeMake(128, (NSUInteger)n_tok, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [en endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    double gms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    ctx->ka_last_ns.store(mono_ns_k3(), std::memory_order_relaxed);
+    ctx->ka_pause.store(false, std::memory_order_relaxed);
+    if (gpu_ms_out) *gpu_ms_out += gms;
+    return 0;
+  }
+}
+
+int exl3m_k3_pf_pack_idx_q4(Exl3MetalK3 *ctx, const uint32_t *tok_idx, int n_touched,
+                            void *amx_bf16, size_t amx_bytes, double *gpu_ms_out) {
+  if (n_touched <= 0) {
+    ctx->ka_last_ns.store(mono_ns_k3(), std::memory_order_relaxed);
+    ctx->ka_pause.store(false, std::memory_order_relaxed);
+    return 0;
+  }
+  @autoreleasepool {
+    if ((size_t)n_touched > ctx->pf_idx_cap) {
+      size_t ncap = std::max<size_t>((size_t)n_touched, 4096);
+      ctx->pf_idx_buf = [ctx->device newBufferWithLength:ncap * 4ULL options:MTLResourceStorageModeShared];
+      if (!ctx->pf_idx_buf) return -1;
+      ctx->pf_idx_cap = ncap;
+    }
+    memcpy([ctx->pf_idx_buf contents], tok_idx, (size_t)n_touched * 4ULL);
+    uint32_t has_amx = (amx_bf16 && amx_bytes > 0) ? 1u : 0u;
+    if (has_amx && (ctx->pf_amx_ptr != (uintptr_t)amx_bf16 || ctx->pf_amx_bytes != amx_bytes)) {
+      ctx->pf_amx_bf16 = [ctx->device newBufferWithBytesNoCopy:amx_bf16 length:amx_bytes
+                                                       options:MTLResourceStorageModeShared deallocator:nil];
+      if (!ctx->pf_amx_bf16) return -2;
+      ctx->pf_amx_ptr = (uintptr_t)amx_bf16;
+      ctx->pf_amx_bytes = amx_bytes;
+    }
+    id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+    id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+    [en setComputePipelineState:ctx->p_pf_pkq4_idx];
+    [en setBuffer:ctx->pf_y                                     offset:0 atIndex:0];
+    [en setBuffer:(has_amx ? ctx->pf_amx_bf16 : ctx->pf_y)      offset:0 atIndex:1];
+    [en setBuffer:ctx->pf_idx_buf                               offset:0 atIndex:2];
+    [en setBuffer:ctx->pf_q4                                    offset:0 atIndex:3];
+    [en setBytes:&has_amx length:4 atIndex:4];
+    [en dispatchThreadgroups:MTLSizeMake(128, (NSUInteger)n_touched, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [en endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    double gms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    ctx->ka_last_ns.store(mono_ns_k3(), std::memory_order_relaxed);
+    ctx->ka_pause.store(false, std::memory_order_relaxed);
+    if (gpu_ms_out) *gpu_ms_out += gms;
+    return 0;
+  }
+}
+
+int exl3m_k3_pf_pack_idx_slice_async(Exl3MetalK3 *ctx, const uint32_t *tok_idx_full, int n_touched_full,
+                                     int slice_off, int slice_len,
+                                     void *amx_bf16, size_t amx_bytes, int cb_slot) {
+  if (cb_slot < 0 || cb_slot > 1 || slice_len <= 0) return -1;
+  @autoreleasepool {
+    if (ctx->pf_pack_cb[cb_slot]) {
+      id<MTLCommandBuffer> prev = ctx->pf_pack_cb[cb_slot];
+      ctx->pf_pack_cb[cb_slot] = nil;
+      [prev waitUntilCompleted];
+    }
+    if (slice_off == 0) {
+      if ((size_t)n_touched_full > ctx->pf_idx_cap) {
+        size_t ncap = std::max<size_t>((size_t)n_touched_full, 4096);
+        ctx->pf_idx_buf = [ctx->device newBufferWithLength:ncap * 4ULL options:MTLResourceStorageModeShared];
+        if (!ctx->pf_idx_buf) return -1;
+        ctx->pf_idx_cap = ncap;
+      }
+      memcpy([ctx->pf_idx_buf contents], tok_idx_full, (size_t)n_touched_full * 4ULL);
+    }
+    uint32_t has_amx = (amx_bf16 && amx_bytes > 0) ? 1u : 0u;
+    if (has_amx && (ctx->pf_amx_ptr != (uintptr_t)amx_bf16 || ctx->pf_amx_bytes != amx_bytes)) {
+      ctx->pf_amx_bf16 = [ctx->device newBufferWithBytesNoCopy:amx_bf16 length:amx_bytes
+                                                       options:MTLResourceStorageModeShared deallocator:nil];
+      if (!ctx->pf_amx_bf16) return -2;
+      ctx->pf_amx_ptr = (uintptr_t)amx_bf16;
+      ctx->pf_amx_bytes = amx_bytes;
+    }
+    id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+    id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+    [en setComputePipelineState:ctx->p_pf_pkq4_idx];
+    [en setBuffer:ctx->pf_y                                     offset:0 atIndex:0];
+    [en setBuffer:(has_amx ? ctx->pf_amx_bf16 : ctx->pf_y)      offset:0 atIndex:1];
+    [en setBuffer:ctx->pf_idx_buf                               offset:(NSUInteger)slice_off * 4ULL atIndex:2];
+    [en setBuffer:ctx->pf_q4                                    offset:(NSUInteger)slice_off * 2304ULL atIndex:3];
+    [en setBytes:&has_amx length:4 atIndex:4];
+    [en dispatchThreadgroups:MTLSizeMake(128, (NSUInteger)slice_len, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [en endEncoding];
+    [cb commit];
+    ctx->pf_pack_cb[cb_slot] = cb;
+    return 0;
+  }
+}
+
+int exl3m_k3_pf_wait_pack_slice(Exl3MetalK3 *ctx, int cb_slot, int is_last, double *gpu_ms_out) {
+  if (cb_slot < 0 || cb_slot > 1) return -1;
+  @autoreleasepool {
+    if (ctx->pf_pack_cb[cb_slot]) {
+      id<MTLCommandBuffer> cb = ctx->pf_pack_cb[cb_slot];
+      ctx->pf_pack_cb[cb_slot] = nil;
+      [cb waitUntilCompleted];
+      if (gpu_ms_out) *gpu_ms_out += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    }
+    if (is_last) {
+      ctx->ka_last_ns.store(mono_ns_k3(), std::memory_order_relaxed);
+      ctx->ka_pause.store(false, std::memory_order_relaxed);
+    }
     return 0;
   }
 }

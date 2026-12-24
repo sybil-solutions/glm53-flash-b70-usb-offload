@@ -104,14 +104,14 @@ DTYPE_MAP = {
 OCL_KERNELS = [
     "zero_u4", "copy_u4",
     "init_streams_bf16_to_f32", "init_streams_bf16_to_bf16",
-    "xport4_pack_f16_to_q4", "xport4_unpack_add_f32",
+    "xport4_pack_f16_to_q4", "xport4_unpack_add_f32", "xport4_unpack_add_f32_idx",
     "mhc_pre_partials_f32", "mhc_pre_finalize_norm_f32",
     "mhc_post_apply_f32", "mhc_contract_norm_f32",
     "mhc_bf16_to_f16_sq", "mhc_sinkhorn_from_mix",
     "mhc_collapse_norm_bf16", "mhc_post_apply_bf16", "mhc_contract_norm_bf16",
     "kda_conv_silu_pf", "kda_conv_silu_multi", "kda_norm_gate_beta",
     "kda_delta_decode_multi", "kda_o_norm_sigmoid",
-    "rmsnorm_f32_to_f16_batch", "mla_kv_norm_store",
+    "rmsnorm_f32_to_f16_batch", "mla_kv_norm_store", "mla_kv_norm_store_q8", "f32_reduce_splitk",
     "dsa_idx_q_fwht", "dsa_idx_k_layernorm",
     "dsa_kpool_compress_pf", "dsa_kpool_save_tail_pf", "dsa_kpool_update_multi",
     "dsa_idx_select_top512_expand", "mla_softmax_sparse",
@@ -152,11 +152,16 @@ ESIMD_KERNELS = [
     "EsimdMoeK3DownGrp64",
     "EsimdF16Gemm2D32x32",
     "EsimdF16Gemm2D64x16",
+    "EsimdF16GemvM1",
     "EsimdMlaHeadGemm32x32",
     "EsimdKdaDeltaPrefill4",
     "EsimdDsaIdxScoreDpas16x16",
+    "EsimdDsaIdxScoreDpas32x16",
     "EsimdMlaScoreDpas64x16",
     "EsimdMlaValueDpas64x16",
+    "EsimdMlaScoreQ8Dpas64x16",
+    "EsimdMlaValueQ8Dpas64x16",
+    "EsimdMlaValueQ8Dpas16x64",
 ]
 
 SC_EXPECTED_BYTES = [4096, 8192, 8192, 4096, 8192, 4096]  # d.suh, d.svh, g.suh, g.svh, u.suh, u.svh
@@ -173,7 +178,8 @@ def main():
 
     model_dir = args.model_dir
     work_dir  = args.work_dir
-    prior_path = args.prior or os.path.join(work_dir, "stats_own_dec.json")
+    md_prior  = os.path.join(work_dir, "stats_multidomain.json")
+    prior_path = args.prior or (md_prior if os.path.exists(md_prior) else os.path.join(work_dir, "stats_own_dec.json"))
     out_path   = args.out   or os.path.join(work_dir, "glm53_manifest.bin")
     ocl_path   = os.path.join(work_dir, "b70_glm53_kernels.bin")
     esimd_dir  = os.path.join(work_dir, "esimd_bins")

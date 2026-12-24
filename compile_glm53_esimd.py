@@ -38,11 +38,16 @@ KERNELS = [
     "EsimdMoeK3DownGrp64",
     "EsimdF16Gemm2D32x32",
     "EsimdF16Gemm2D64x16",
+    "EsimdF16GemvM1",
     "EsimdMlaHeadGemm32x32",
     "EsimdKdaDeltaPrefill4",
     "EsimdDsaIdxScoreDpas16x16",
+    "EsimdDsaIdxScoreDpas32x16",
     "EsimdMlaScoreDpas64x16",
     "EsimdMlaValueDpas64x16",
+    "EsimdMlaScoreQ8Dpas64x16",
+    "EsimdMlaValueQ8Dpas64x16",
+    "EsimdMlaValueQ8Dpas16x64",
 ]
 
 def extract_zebin(so_bytes: bytes, kname: str) -> bytes:
@@ -98,12 +103,13 @@ def check_ze_info(blob: bytes, kname: str):
     return g, sp, sc, sl
 
 def main():
+    targets = sys.argv[1:] if len(sys.argv) > 1 else KERNELS
     # Copy source to sero-omarchy:/tmp/glm53_build/
     subprocess.run(["ssh", "-o", "BatchMode=yes", "sero-omarchy", "mkdir -p /tmp/glm53_build"], check=True)
     subprocess.run(["scp", "-q", str(SRC_LOCAL), "sero-omarchy:/tmp/glm53_build/b70_glm53_esimd.cpp"], check=True)
 
-    # Compile all kernels in parallel inside one docker container on sero-omarchy!
-    klist = " ".join(KERNELS)
+    # Compile selected kernels in parallel inside one docker container on sero-omarchy!
+    klist = " ".join(targets)
     cmd = f"""docker run --rm --entrypoint /bin/bash -v /tmp/glm53_build:/work strata-sycl-dev:latest -c '
 export PATH=/opt/intel/oneapi/compiler/2026.1/bin:$PATH
 compile_one() {{
@@ -115,7 +121,7 @@ compile_one() {{
 export -f compile_one
 printf "%s\\n" {klist} | xargs -P 12 -I{{}} bash -c "compile_one {{}} || exit 255"
 '"""
-    print(f"Compiling {len(KERNELS)} ESIMD kernels on sero-omarchy (P=12)...", flush=True)
+    print(f"Compiling {len(targets)} ESIMD kernel(s) on sero-omarchy (P=12)...", flush=True)
     r = subprocess.run(["ssh", "-o", "BatchMode=yes", "sero-omarchy", cmd], capture_output=True, text=True)
     if r.returncode != 0:
         print("COMPILE FAILED:\n", r.stdout, r.stderr)
@@ -181,7 +187,7 @@ sys.exit(1 if bad else 0)
         sys.exit(1)
 
     subprocess.run(["rsync", "-az", "sero-omarchy:/tmp/glm53_build/bins/", str(OUT_DIR) + "/"], check=True)
-    print(f"ALL {len(KERNELS)} ESIMD ZEBins verified & synced to {OUT_DIR}!")
+    print(f"ALL {len(targets)} ESIMD ZEBin(s) verified & synced to {OUT_DIR}!")
 
 if __name__ == "__main__":
     main()
