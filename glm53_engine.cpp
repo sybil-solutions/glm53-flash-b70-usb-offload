@@ -608,13 +608,17 @@ struct Glm53Engine {
   B70Kernel *e_gemv[7] = {};
   B70Kernel *e_dpas4[7] = {}, *e_dpas8[7] = {}, *e_dpas32[7] = {}, *e_dpas64[7] = {}, *e_dpas32nt2[7] = {};
   B70Kernel *e_deq_vnni[7] = {}, *e_gemm_vnni = nullptr;
+  B70Kernel *e_vnni_fold_n = nullptr, *e_vnni_fold_k = nullptr;
+  B70Kernel *e_gemm_vnni_dir = nullptr, *e_gemm_vnni_dir16 = nullptr;
   B70Kernel *e_moe_gu1 = nullptr, *e_moe_dn1 = nullptr;
   B70Kernel *e_moe_gu4 = nullptr, *e_moe_dn4 = nullptr;
   B70Kernel *e_moe_gu16 = nullptr, *e_moe_dn16 = nullptr;
   B70Kernel *e_moe_gu64 = nullptr, *e_moe_dn64 = nullptr;
   B70Kernel *e_f16_32 = nullptr, *e_f16_64 = nullptr, *e_f16_64_out16 = nullptr, *e_f16_gemv1 = nullptr, *e_mla_hd = nullptr;
-  B70Kernel *e_kda_pf = nullptr, *e_kda_pf8 = nullptr, *e_idx_sc = nullptr, *e_idx_sc32 = nullptr;
-  B70Kernel *e_mla_sc = nullptr, *e_mla_val = nullptr, *e_mla_sc_q8 = nullptr, *e_mla_val_q8 = nullptr;
+  B70Kernel *e_kda_pf = nullptr, *e_kda_pf8 = nullptr, *e_kda_ch16_prep = nullptr, *e_kda_ch16_dpas = nullptr;
+  B70Kernel *e_idx_sc = nullptr, *e_idx_sc32 = nullptr;
+  B70Kernel *e_mla_sc = nullptr, *e_mla_val = nullptr, *e_mla_sc_q8 = nullptr, *e_mla_val_q8 = nullptr, *e_mla_val_q8_32 = nullptr;
+  B70Kernel *e_mhc_pre = nullptr;
 
   // Model weights & runtime VAs
   TensorLoc emb_loc{};
@@ -722,6 +726,7 @@ struct Glm53Engine {
   uint64_t pf_mhc_pre = 0;      // [T_grp, 4] f32
   uint64_t pf_mhc_post = 0;     // [T_grp, 4] f32
   uint64_t pf_mhc_comb = 0;     // [T_grp, 16] f32
+  uint64_t pf_vnni_cache = 0;   // Sprint 13B: 256 MiB temporary per-layer Pre-VNNI FP16 cache (T>=16384)!
 
   // Per-slot state tracking
   struct SlotState {
@@ -737,6 +742,11 @@ struct Glm53Engine {
   int pf_amx_pct     = 30;    // % of remaining cold experts routed to 6-worker split Apple M4 CPU BF16 SME (T >= 4096; S11D 707 tok/s winner!)
   double pf_b70_ms_kt = 1.35; // analytic model: B70 XMX ms per 1K token-experts (Two-Stage K3 VNNI32x32!)
   double pf_m4_ms_kt  = 10.6; // analytic model: M4 Metal+SME parallel ms per 1K token-experts (calibrated from S11C!)
+  double pf_m4_ovh_ms = 1.5;  // per-expert M4 Metal/SME fixed overhead (tunable via GLM53_M4_OVH_MS)
+  int pf_mhc_p        = 16;   // Sprint 14C: split-K P for fused EsimdMhcBf16PreMixSq (16 -> 1024 thr, 4x occ; capped at 8 if unfused!)
+  int use_fused_mhc   = 1;    // Sprint 14C: 1 = fused EsimdMhcBf16PreMixSq (eliminates 550 GB d_mhc_xf16 VRAM roundtrip!)
+  int use_mla_val32   = 1;    // Sprint 14D: 1 = EsimdMlaValueQ8Dpas32x32 (2x less KV dequant/VNNI ALU + 1 scale/tok!)
+  int pf_mla_s        = 128;  // MLA prefill slice (128 verified optimal for full 4096-thread e_mla_val_q8 occupancy!)
   int pf_ram_b70     = 1;     // Sprint 11D: jointly stage heaviest RAM SLRU experts onto B70 via BCS0 during wave0 NVMe!
   int pf_overlap_d2h = 1;     // overlap pf_q4 D2H slices behind b70_attn chunks!
   int pf_bcs_d2h     = 1;     // Sprint 11A: 1 = hardware-concurrent BCS0 D2H (eliminates 5-way chunk splitting & 19K CCS0 PIPE_CONTROLs!)
@@ -744,10 +754,18 @@ struct Glm53Engine {
   int vnni_l2_mb     = 16;    // Sprint 11C: cap VNNI dequant N-slice to 16 MiB (<18 MiB B70 L2) when occupancy >= 2048 threads!
   int pf_use_x4      = 1;     // 0=never, 1=auto (T>=2048), 2=always xport4 over USB4
   int use_kda_pf8    = 0;     // 0 = fast proven 2.04 ms EsimdKdaDeltaPrefill4 (2D-LSC + dot4); EsimdKda8 hung!
+  int use_kda_ch16   = 0;     // Sprint 15A: optional Chunk-16 WY/XMX KDA (exact 98.51% top1, +3.6s L2 S traffic; opt-in!)
   int use_dpas32nt2  = 0;     // 1 = EsimdDpasK{4,5}MB32NT2 (32x32 tile), 0 = MB64 (64x16 tile)
   int use_vnni_gemm  = 1;     // Sprint 10D: 1 = Two-Stage EXL3 Dequant -> Pre-VNNI FP16 + Pure XMX 32x32 GEMM (M>=128)!
+  int use_vnni_direct = 1;    // Sprint 16: 1 = Fold suh*H128 + H128*svh one-shot into pf_vnni_cache -> direct 2D-LSC XMX GEMM (0 e_had, 0 e_red!)
   int use_moe_vnni   = 1;     // Sprint 11B: 1 = Two-Stage K3 Dequant ONCE + Pure XMX 32x32 GEMM for heavy B70 MoE experts!
   int moe_vnni_min_r = 512;   // Min tokens R per B70 expert to switch from grouped MB64 to Two-Stage K3 VNNI (calibrated crossover ~564)!
+  int use_shared_whole_t = 1; // Sprint 13A: 1 = Dequant Shared Expert ONCE -> Whole-T B=2048 VNNI on idle CCS0 || BCS0 ram_b70_e!
+  int use_dense_pre_vnni = 1; // Sprint 13B: 1 = Dequant KDA/DSA EXL3 weights ONCE/layer into 256 MiB lent cache (eliminates 91x K=5 dequant!)
+  int prof_attn      = 0;     // Sprint 13A: 1 = print 6-bucket attn breakdown on L0/L3/L4 for T>=16384 (GLM53_PROF_ATTN=1)
+  bool prof_sub_active = false;
+  double pa_kda_qkv = 0, pa_kda_fgb = 0, pa_kda_del = 0, pa_kda_op = 0;
+  double pa_dsa_qkv = 0, pa_dsa_idx = 0, pa_dsa_mla = 0, pa_dsa_op = 0;
   // Pre-allocated O(1) CSR workspace for emit_b70_moe_grp_wave (ZERO heap allocs / ZERO unordered_map!)
   std::vector<uint32_t> csr_stamp;
   uint32_t csr_gen = 0;
@@ -758,19 +776,24 @@ struct Glm53Engine {
   int ngram_k        = 7;     // Sprint 12C: Hybrid MTP-gated N-gram prompt-lookup max draft tokens (0 = off, greedy lossless!)
   float ngram_mtp_conf = 0.20f; // Sprint 12C: min MTP prob to accept an N-gram token (0 = blind N-gram; >0 = MTP-verified N-gram!)
   int spec_scratch   = 1;     // Sprint 12C: 1 = load 1-off speculative row>=1 misses into nvme_ring[16..63] (chunk 7 -> 0 RamLruK3 eviction!)
+  int ghost_admit    = 1;     // Sprint 14B: 1 = 2-hit W-TinyLFU ghost admission via chunk-7 scratch (+7.4-8.0% C=1, +4.3% C=4, 0 swap!)
+  std::vector<uint8_t> ghost_hits;
+  uint64_t ghost_decay_toks = 0;
   int split_miss_min = 8;     // Sprint 12H: exact sweet spot (full-QD on C=1 1..7 misses, 2/3:1/3 overlap on C=4 8..16 misses -> +20.9% C=4 & +13.2% C=1!)
   int promo_sync_fix = 1;     // Sprint 12F: 1 = overlap non-blocking BCS0 dyn_promo inside NVMe reads (0 ms exposed stall!)
   int dec_nvme_thr   = 16;    // Sprint 12C: configurable decode NVMe worker thread cap (tune XNU UBC contention!)
-  int ubc_warm_n     = 0;     // Sprint 12C: optional startup UBC pre-warm count (deduplicated Tier-2.5 RAM!)
+  int ubc_warm_n     = 500;   // Sprint 15B: startup UBC pre-warm count (deduplicated Tier-2.5 RAM: 4.39 GiB clean UBC, 0 swap!)
+  int ubc_no_dup     = 1;     // Sprint 15B: 1 = route Tier-2.5 UBC hits 1-2 to chunk-7 scratch (zero RamLruK3 duplication!)
   int mtp_ubc_warm   = 1;     // Sprint 12D: 1 = pre-warm all 288 MTP experts into clean macOS UBC at startup (~1.1 s -> 12x faster mtp_draft!)
   std::vector<uint8_t> exp_in_ubc_tier; // 1 for Tier-2.5 UBC pre-warmed main experts (prefill hits UBC without polluting it!)
-  int dyn_promo      = 1;     // dynamic exclusive CLOCK promotion from RAM SLRU -> B70 (protects top-10% universal prior!)
-  int promo_min_hits = 2;     // min RAM SLRU hits before promoting (proven optimal 2.65 tok/s C=1 in S10D cold A/B!)
+  int dyn_promo      = 1;     // dynamic exclusive CLOCK promotion from RAM SLRU -> B70 (protects top-35% universal prior!)
+  int promo_min_hits = 3;     // Sprint 16B: min post-admission RAM SLRU hits before B70 promo (stops multi-req B70 prior decay!)
   int layer_prefetch = 1;     // Layer-Ahead Router Prefetch (L+1 router on L's x_norm -> async NVMe into nvme_ring!)
   int pf_ahead_max   = 1;     // surgical top-1 L+1 miss prefetch (proven +15.3% cold C=1 vs pf=2 on 2.23 GB/s SSD!)
   int pf_scale_m     = 0;     // keep surgical top-1 prefetch even at M>=3 (proven faster than pf=2 on 2.23 GB/s SSD!)
   float mtp_conf     = 0.85f; // Sprint 12C: NVMe-calibrated high-confidence adaptive MTP per-token prob threshold
   float mtp_cum_conf = 0.65f; // Sprint 12C: cumulative draft prob threshold
+  float mtp_stoch_boost = 0.05f; // Sprint 15B: extra stochastic rejection threshold margin (prevents cold T=0.8 over-draft!)
   int use_rec_kda    = 1;     // pre-recorded static B70 batches for Dense/KDA/MTP ckpt!
   int decode_cache   = 1;     // Sprint 12H: 1 = F_NOCACHE=0 Tier-2.5 macOS UBC (2.53 tok/s C=1, 3.58 tok/s C=4, -7.65s C=4 TTFT, 0 MiB swap!)
   int short_pf_cache_max = 0; // keep cold short prefill F_NOCACHE=1 -> prevents UBC pollution & keeps C4 TTFT ~23.6 s!
@@ -997,6 +1020,11 @@ struct Glm53Engine {
     if (const char *s = getenv("GLM53_PF_AMX_PCT"))   pf_amx_pct     = std::clamp(atoi(s), 0, 80);
     if (const char *s = getenv("GLM53_B70_MS_KT"))    pf_b70_ms_kt   = std::max(0.2, atof(s));
     if (const char *s = getenv("GLM53_M4_MS_KT"))     pf_m4_ms_kt    = std::max(1.0, atof(s));
+    if (const char *s = getenv("GLM53_M4_OVH_MS"))    pf_m4_ovh_ms   = std::max(0.0, atof(s));
+    if (const char *s = getenv("GLM53_MHC_P"))        pf_mhc_p       = std::clamp(atoi(s), 1, 16);
+    if (const char *s = getenv("GLM53_FUSED_MHC"))    use_fused_mhc  = atoi(s);
+    if (const char *s = getenv("GLM53_MLA_VAL32"))    use_mla_val32  = atoi(s);
+    if (const char *s = getenv("GLM53_MLA_S"))        pf_mla_s       = std::clamp(atoi(s), 16, 128);
     if (const char *s = getenv("GLM53_PF_OVERLAP_D2H")) pf_overlap_d2h = atoi(s);
     if (const char *s = getenv("GLM53_BCS_D2H"))      pf_bcs_d2h     = atoi(s);
     if (const char *s = getenv("GLM53_PF_OV_H2D"))    pf_overlap_h2d = atoi(s);
@@ -1004,10 +1032,15 @@ struct Glm53Engine {
     if (const char *s = getenv("GLM53_VNNI_L2_MB"))   vnni_l2_mb     = std::max(0, atoi(s));
     if (const char *s = getenv("GLM53_PF_X4"))        pf_use_x4      = atoi(s);
     if (const char *s = getenv("GLM53_KDA_PF8"))      use_kda_pf8    = atoi(s);
+    if (const char *s = getenv("GLM53_KDA_CHUNK16"))  use_kda_ch16   = atoi(s);
     if (const char *s = getenv("GLM53_DPAS32NT2"))    use_dpas32nt2  = atoi(s);
     if (const char *s = getenv("GLM53_VNNI_GEMM"))    use_vnni_gemm  = atoi(s);
+    if (const char *s = getenv("GLM53_VNNI_DIRECT"))  use_vnni_direct = atoi(s);
     if (const char *s = getenv("GLM53_MOE_VNNI"))     use_moe_vnni   = atoi(s);
     if (const char *s = getenv("GLM53_MOE_VNNI_MIN_R")) moe_vnni_min_r = std::max(32, atoi(s));
+    if (const char *s = getenv("GLM53_SHARED_WHOLE_T")) use_shared_whole_t = atoi(s);
+    if (const char *s = getenv("GLM53_DENSE_PRE_VNNI")) use_dense_pre_vnni = atoi(s);
+    if (const char *s = getenv("GLM53_PROF_ATTN"))      prof_attn      = atoi(s);
     if (const char *s = getenv("GLM53_MTP_MODE"))      mtp_mode       = atoi(s);
     if (const char *s = getenv("GLM53_MTP_DEBUG"))     mtp_debug      = atoi(s);
     if (const char *s = getenv("GLM53_MTP_OFFLOAD"))   mtp_offload    = atoi(s);
@@ -1015,10 +1048,12 @@ struct Glm53Engine {
     if (const char *s = getenv("GLM53_NGRAM_K"))       ngram_k        = std::clamp(atoi(s), 0, 7);
     if (const char *s = getenv("GLM53_NGRAM_MTP_CONF")) ngram_mtp_conf = (float)atof(s);
     if (const char *s = getenv("GLM53_SPEC_SCRATCH"))  spec_scratch   = atoi(s);
+    if (const char *s = getenv("GLM53_GHOST_ADMIT"))   ghost_admit    = atoi(s);
     if (const char *s = getenv("GLM53_SPLIT_MISS_MIN")) split_miss_min = std::clamp(atoi(s), 2, 64);
     if (const char *s = getenv("GLM53_PROMO_FIX"))     promo_sync_fix = atoi(s);
     if (const char *s = getenv("GLM53_DEC_NVME_THR"))  dec_nvme_thr   = std::clamp(atoi(s), 1, 32);
     if (const char *s = getenv("GLM53_UBC_WARM_N"))    ubc_warm_n     = std::max(0, atoi(s));
+    if (const char *s = getenv("GLM53_UBC_NO_DUP"))    ubc_no_dup     = atoi(s);
     if (const char *s = getenv("GLM53_MTP_UBC_WARM"))  mtp_ubc_warm   = atoi(s);
     if (const char *s = getenv("GLM53_DYN_PROMO"))     dyn_promo      = atoi(s);
     if (const char *s = getenv("GLM53_PROMO_HITS"))     promo_min_hits = std::max(1, atoi(s));
@@ -1027,6 +1062,7 @@ struct Glm53Engine {
     if (const char *s = getenv("GLM53_PF_SCALE_M"))     pf_scale_m     = atoi(s);
     if (const char *s = getenv("GLM53_MTP_CONF"))       mtp_conf       = (float)atof(s);
     if (const char *s = getenv("GLM53_MTP_CUM_CONF"))   mtp_cum_conf   = (float)atof(s);
+    if (const char *s = getenv("GLM53_MTP_STOCH_BOOST")) mtp_stoch_boost = (float)atof(s);
     if (const char *s = getenv("GLM53_REC_KDA"))        use_rec_kda    = atoi(s);
     if (const char *s = getenv("GLM53_DECODE_CACHE"))   decode_cache   = atoi(s);
     if (const char *s = getenv("GLM53_SHORT_PF_CACHE")) short_pf_cache_max = std::max(0, atoi(s));
@@ -1099,7 +1135,8 @@ struct Glm53Engine {
     if (const_len) rd(const_bytes.data(), const_len);
 
     // 2. Open Intel Arc Pro B70 over Chestnut USB4
-    b70 = b70_open(libusb_path, 0);
+    int do_reset_gt = getenv("GLM53_RESET_GT") ? atoi(getenv("GLM53_RESET_GT")) : 0;
+    b70 = b70_open(libusb_path, do_reset_gt);
     if (!b70) { fprintf(stderr, "glm53: b70_open failed!\n"); return false; }
 
     uint64_t const_va = 0;
@@ -1174,6 +1211,10 @@ struct Glm53Engine {
     e_deq_vnni[4] = need_k("EsimdDequantK4Vnni");
     e_deq_vnni[5] = need_k("EsimdDequantK5Vnni");
     e_gemm_vnni   = need_k("EsimdGemmVnni32x32");
+    e_vnni_fold_n     = need_k("EsimdVnniFoldN");
+    e_vnni_fold_k     = need_k("EsimdVnniFoldK");
+    e_gemm_vnni_dir   = need_k("EsimdGemmVnniDirect32x32");
+    e_gemm_vnni_dir16 = need_k("EsimdGemmVnniDirect32x32F16");
     e_moe_gu1 = need_k("EsimdMoeK3GuM1"); e_moe_dn1 = need_k("EsimdMoeK3DownM1");
     e_moe_gu4 = need_k("EsimdMoeK3GuMB4"); e_moe_dn4 = need_k("EsimdMoeK3DownMB4");
     e_moe_gu16 = need_k("EsimdMoeK3GuGrp16"); e_moe_dn16 = need_k("EsimdMoeK3DownGrp16");
@@ -1182,9 +1223,12 @@ struct Glm53Engine {
     e_f16_64_out16 = need_k("EsimdF16Gemm2D64x16OutF16");
     e_f16_gemv1 = need_k("EsimdF16GemvM1"); e_mla_hd = need_k("EsimdMlaHeadGemm32x32");
     e_kda_pf = need_k("EsimdKdaDeltaPrefill4"); e_kda_pf8 = need_k("EsimdKdaDeltaPrefill8");
+    e_kda_ch16_prep = need_k("EsimdKdaChunk16Prep"); e_kda_ch16_dpas = need_k("EsimdKdaChunk16Dpas");
     e_idx_sc = need_k("EsimdDsaIdxScoreDpas16x16"); e_idx_sc32 = need_k("EsimdDsaIdxScoreDpas32x16");
     e_mla_sc = need_k("EsimdMlaScoreDpas64x16"); e_mla_val = need_k("EsimdMlaValueDpas64x16");
     e_mla_sc_q8 = need_k("EsimdMlaScoreQ8Dpas64x16"); e_mla_val_q8 = need_k("EsimdMlaValueQ8Dpas16x64");
+    e_mla_val_q8_32 = need_k("EsimdMlaValueQ8Dpas32x32");
+    e_mhc_pre = need_k("EsimdMhcBf16PreMixSq");
 
     // 4. Upload all fixed weights for Layers 0..44 + LM Head
     fprintf(stderr, "glm53: loading fixed weights for 45 layers + lm_head onto B70...\n");
@@ -1473,9 +1517,11 @@ struct Glm53Engine {
     exp_b70_slot.assign(N_MAIN_EXP, -1);
     b70_slot_gid.assign(total_b70_slots, -1);
     b70_slot_ref.assign(total_b70_slots, 0);
-    b70_core_end   = N_STAGE_B70 + (n_b70_experts * 20) / 100; // Sprint 12F: protect top-20% universal prior (~460 experts)
+    b70_core_end   = N_STAGE_B70 + (n_b70_experts * 35) / 100; // Sprint 16B: protect top-35% universal prior (~805-926 experts)
     b70_clock_hand = std::max(b70_core_end, b70_active_end - 1); // Start at COLDEST tail expert (#2303) and walk backward!
     router_tot_counts.assign(N_MAIN_EXP, 0);
+    ghost_hits.assign(N_MAIN_EXP, 0);
+    ghost_decay_toks = 0;
     {
       double th0 = now_ms();
       // Double-buffered NVMe || USB4 H2D startup upload (hides ~9 s of SSD read behind USB4!)
@@ -1672,7 +1718,8 @@ struct Glm53Engine {
   // =========================================================================
   void emit_exl3(uint64_t x_f16, const Exl3MatVA &W, uint64_t y_out, bool y_is_f16,
                  int M, uint64_t part_va = 0, int force_P = 0,
-                 uint64_t w_vnni_va = 0, uint64_t w_vnni_bytes = 0)
+                 uint64_t w_vnni_va = 0, uint64_t w_vnni_bytes = 0,
+                 uint64_t predeq_va = 0)
   {
     if (part_va == 0) part_va = d_part0;
     const int K = W.K_dim, N = W.N_dim, b = W.bits;
@@ -1685,6 +1732,29 @@ struct Glm53Engine {
       b70_batch_dispatch(b70, e_gemv[b], (uint32_t)((N / 64) * P), 1, 1, 1, 1, 1, ag, 6, 1);
       uint64_t ar[6] = {part_va, W.svh, y_out, 1ULL, (uint64_t)N, (uint64_t)P};
       b70_batch_dispatch(b70, y_is_f16 ? e_red16 : e_red, (uint32_t)(N / 128), 1, 1, 1, 1, 1, ar, 6, 1);
+      return;
+    }
+
+    // Sprint 16: One-shot Folded Plain Pre-VNNI -> Direct 2D-LSC XMX 32x32 GEMM (ZERO e_had, ZERO e_red, ZERO part_va!)
+    const bool can_dir = (use_vnni_direct && e_vnni_fold_n && e_vnni_fold_k && e_gemm_vnni_dir && e_gemm_vnni_dir16);
+    if (predeq_va != 0 && use_vnni_gemm && can_dir && M >= 2 && force_P == 0 && ((K & 127) == 0) && ((N & 127) == 0)) {
+      uint64_t agd[6] = {x_f16, predeq_va, y_out, (uint64_t)M, (uint64_t)K, (uint64_t)N};
+      uint32_t gx = (uint32_t)((N / 32) * ((M + 31) / 32));
+      b70_batch_dispatch(b70, y_is_f16 ? e_gemm_vnni_dir16 : e_gemm_vnni_dir, gx, 1, 1, 1, 1, 1, agd, 6, 1);
+      return;
+    }
+
+    // Sprint 13B: One-shot Per-Layer Pre-VNNI FP16 cache -> ZERO per-chunk trellis dequantization + SW_N=8 L2 reuse!
+    if (predeq_va != 0 && use_vnni_gemm && M >= 128 && force_P == 0 && e_gemm_vnni && ((N / 16) & 1) == 0) {
+      int tot_nt = N / 16;
+      int Mp = ((M + 31) / 32) * 32;
+      uint64_t ah[6] = {x_f16, W.suh, d_xh_blk, (uint64_t)M, (uint64_t)K, (uint64_t)Mp};
+      b70_batch_dispatch(b70, e_had, (uint32_t)(Mp * (K / 128)), 1, 1, 1, 1, 1, ah, 6, 1);
+      uint64_t agm[9] = {d_xh_blk, predeq_va, part_va, (uint64_t)M, (uint64_t)K, (uint64_t)N,
+                         (uint64_t)Mp, 0ULL, (uint64_t)tot_nt};
+      b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((tot_nt / 2) * (Mp / 32)), 1, 1, 1, 1, 1, agm, 9, 1);
+      uint64_t ar[6] = {part_va, W.svh, y_out, (uint64_t)M, (uint64_t)N, 1ULL};
+      b70_batch_dispatch(b70, y_is_f16 ? e_red16 : e_red, (uint32_t)(M * (N / 128)), 1, 1, 1, 1, 1, ar, 6, 1);
       return;
     }
 
@@ -1751,9 +1821,55 @@ struct Glm53Engine {
   // Fused Gate+Up -> Clamped SwiGLU(10.0) -> Down (works for BOTH Dense MLP FF=12288 and Shared Expert FF=2048!)
   void emit_exl3_swiglu_mlp(uint64_t x_f16, const Exl3MatVA &Wg, const Exl3MatVA &Wu, const Exl3MatVA &Wd,
                             uint64_t y_out_f32, int M,
-                            uint64_t w_vnni_va = 0, uint64_t w_vnni_bytes = 0)
+                            uint64_t w_vnni_va = 0, uint64_t w_vnni_bytes = 0,
+                            uint64_t pv_g = 0, uint64_t pv_u = 0, uint64_t pv_d = 0)
   {
     const int K = Wg.K_dim, FF = Wg.N_dim, b = Wg.bits;
+    if (M >= 32 && pv_g && pv_u && pv_d && use_vnni_gemm && e_gemm_vnni) {
+      // Sprint 14C + 16: Zero-dequant pre-cached VNNI path (L0..L2 Dense MLP dequanted & folded ONCE per layer!)
+      int Mp = ((M + 31) / 32) * 32;
+      const bool can_dir = (use_vnni_direct && e_vnni_fold_n && e_vnni_fold_k && e_gemm_vnni_dir);
+      if (can_dir) {
+        // Gate & Up folded on K-side (suh*H128): ZERO e_had, parallel Gate || Up straight from x_f16!
+        uint64_t agg[6] = {x_f16, pv_g, d_part0, (uint64_t)M, (uint64_t)K, (uint64_t)FF};
+        uint64_t agu[6] = {x_f16, pv_u, d_part1, (uint64_t)M, (uint64_t)K, (uint64_t)FF};
+        uint32_t g_gu = (uint32_t)((FF / 32) * ((M + 31) / 32));
+        b70_batch_dispatch(b70, e_gemm_vnni_dir, g_gu, 1, 1, 1, 1, 1, agg, 6, 0);
+        b70_batch_dispatch(b70, e_gemm_vnni_dir, g_gu, 1, 1, 1, 1, 1, agu, 6, 1);
+
+        uint64_t asw[11] = {d_part0, d_part1, Wg.svh, Wu.svh, Wd.suh, d_xh_blk,
+                            (uint64_t)M, (uint64_t)FF, 1ULL, (uint64_t)Mp, 1ULL};
+        b70_batch_dispatch(b70, k_swiglu_hadd, (uint32_t)(Mp * (FF / 128)), 1, 1, 16, 1, 1, asw, 11, 1);
+
+        // Down folded on N-side (H128*svh): writes DIRECTLY to y_out_f32 -> ZERO e_red!
+        uint64_t agd[9] = {d_xh_blk, pv_d, y_out_f32, (uint64_t)M, (uint64_t)FF, (uint64_t)K,
+                           (uint64_t)Mp, 0ULL, (uint64_t)(K / 16)};
+        b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((K / 32) * (Mp / 32)), 1, 1, 1, 1, 1, agd, 9, 1);
+        return;
+      }
+      uint64_t ahg[6] = {x_f16, Wg.suh, d_xh_blk, (uint64_t)M, (uint64_t)K, (uint64_t)Mp};
+      b70_batch_dispatch(b70, e_had, (uint32_t)(Mp * (K / 128)), 1, 1, 1, 1, 1, ahg, 6, 1);
+      uint64_t agg[9] = {d_xh_blk, pv_g, d_part0, (uint64_t)M, (uint64_t)K, (uint64_t)FF,
+                         (uint64_t)Mp, 0ULL, (uint64_t)(FF / 16)};
+      b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((FF / 32) * (Mp / 32)), 1, 1, 1, 1, 1, agg, 9, 1);
+
+      uint64_t ahu[6] = {x_f16, Wu.suh, d_xh_blk, (uint64_t)M, (uint64_t)K, (uint64_t)Mp};
+      b70_batch_dispatch(b70, e_had, (uint32_t)(Mp * (K / 128)), 1, 1, 1, 1, 1, ahu, 6, 1);
+      uint64_t agu[9] = {d_xh_blk, pv_u, d_part1, (uint64_t)M, (uint64_t)K, (uint64_t)FF,
+                         (uint64_t)Mp, 0ULL, (uint64_t)(FF / 16)};
+      b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((FF / 32) * (Mp / 32)), 1, 1, 1, 1, 1, agu, 9, 1);
+
+      uint64_t asw[11] = {d_part0, d_part1, Wg.svh, Wu.svh, Wd.suh, d_xh_blk,
+                          (uint64_t)M, (uint64_t)FF, 1ULL, (uint64_t)Mp, 1ULL};
+      b70_batch_dispatch(b70, k_swiglu_hadd, (uint32_t)(Mp * (FF / 128)), 1, 1, 16, 1, 1, asw, 11, 1);
+
+      uint64_t agd[9] = {d_xh_blk, pv_d, d_part0, (uint64_t)M, (uint64_t)FF, (uint64_t)K,
+                         (uint64_t)Mp, 0ULL, (uint64_t)(K / 16)};
+      b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((K / 32) * (Mp / 32)), 1, 1, 1, 1, 1, agd, 9, 1);
+      uint64_t ard[6] = {d_part0, Wd.svh, y_out_f32, (uint64_t)M, (uint64_t)K, 1ULL};
+      b70_batch_dispatch(b70, e_red, (uint32_t)(M * (K / 128)), 1, 1, 1, 1, 1, ard, 6, 1);
+      return;
+    }
     if (M == 1) {
       int Pgu = (FF <= 2048) ? 8 : 4;
       int Pd  = 4;
@@ -1928,15 +2044,48 @@ struct Glm53Engine {
     b70_batch_dispatch(b70, k_router, (uint32_t)M, 1, 1, 16, 1, 1, artn, 5, 1);
   }
 
+  void emit_mhc_pre_bf16(const HcSiteVA &hc, uint64_t norm_w,
+                         uint64_t dst_pre, uint64_t dst_post, uint64_t dst_comb, uint64_t dst_xn,
+                         int c0, int C)
+  {
+    if (use_fused_mhc && e_mhc_pre) {
+      int P = pf_mhc_p;
+      uint64_t mix_va = d_mhc_xf16;
+      uint64_t sqp_va = d_mhc_xf16 + (2ULL << 20);
+      uint64_t af[7] = {pf_streams_bf16, hc.fn_f16, mix_va, sqp_va,
+                        (uint64_t)c0, (uint64_t)C, (uint64_t)P};
+      uint32_t gx = (uint32_t)(((C + 15) / 16) * P);
+      b70_batch_dispatch(b70, e_mhc_pre, gx, 1, 1, 1, 1, 1, af, 7, 1);
+      uint64_t ars[6] = {sqp_va, d_mhc_sq, (uint64_t)C, 1ULL, (uint64_t)P, f32_u64(1.0f)};
+      b70_batch_dispatch(b70, k_f32_red, (uint32_t)((C + 15) / 16), 1, 1, 16, 1, 1, ars, 6, 1);
+      uint64_t a2[9] = {mix_va, d_mhc_sq, hc.base, hc.scale,
+                        dst_pre, dst_post, dst_comb, (uint64_t)C, (uint64_t)P};
+      b70_batch_dispatch(b70, k_mhc_sink, (uint32_t)C, 1, 1, 16, 1, 1, a2, 9, 1);
+    } else {
+      int P = std::min(pf_mhc_p, 8);
+      uint64_t a1[5] = {pf_streams_bf16, d_mhc_xf16, d_mhc_sq, (uint64_t)c0, (uint64_t)C};
+      b70_batch_dispatch(b70, k_mhc_bf2h, (uint32_t)C, 1, 1, 16, 1, 1, a1, 5, 1);
+      emit_f16_gemm(hc.fn_f16, d_mhc_xf16, d_mhc_mixp, C, HC_DIM, 24, 0, 0, 1.0f, P);
+      uint64_t a2[9] = {d_mhc_mixp, d_mhc_sq, hc.base, hc.scale,
+                        dst_pre, dst_post, dst_comb, (uint64_t)C, (uint64_t)P};
+      b70_batch_dispatch(b70, k_mhc_sink, (uint32_t)C, 1, 1, 16, 1, 1, a2, 9, 1);
+    }
+    uint64_t a3[6] = {pf_streams_bf16, dst_pre, norm_w, dst_xn, (uint64_t)c0, (uint64_t)C};
+    b70_batch_dispatch(b70, k_mhc_coll, (uint32_t)C, 1, 1, 16, 1, 1, a3, 6, 1);
+  }
+
   // KDA Attention Sublayer (works for BOTH prefill C tokens on 1 slot AND multi-slot/spec decode M <= 8!)
   // Optional on_split(ud) splits prefill KDA into 3 fat batches (qkv_proj 6.4ms | fgb+conv+ngb 4.1ms | delta+o_proj 5.8ms)
   // so overlapped pf_q4 D2H runs with ZERO GPU bubbles!
   void emit_kda_attn(const LayerVA &L, uint64_t x_norm_f16, uint64_t y_out_f32,
                      int M, bool is_prefill, int pf_slot, uint64_t slot_ids_va, bool save_replay,
-                     int (*on_split)(void *) = nullptr, void *split_ud = nullptr)
+                     int (*on_split)(void *) = nullptr, void *split_ud = nullptr,
+                     uint64_t pv_qkv = 0, uint64_t pv_op = 0)
   {
     const KdaWeightsVA &Kda = L.kda;
-    emit_exl3(x_norm_f16, Kda.qkv_proj, d_qkv_raw, false, M, 0, 0, d_qkv_conv, 96ULL << 20);
+    double tp0 = prof_sub_active ? now_ms() : 0.0;
+    emit_exl3(x_norm_f16, Kda.qkv_proj, d_qkv_raw, false, M, 0, 0, d_qkv_conv, 96ULL << 20, pv_qkv);
+    if (prof_sub_active) { b70_batch_submit(b70, 60.0); pa_kda_qkv += now_ms() - tp0; tp0 = now_ms(); b70_batch_begin(b70); }
     if (on_split && on_split(split_ud) != 0) return;
     uint64_t fa_va = d_kda_ab;
     uint64_t ga_va = d_kda_ab + (uint64_t)C_CHUNK * 128ULL * 4ULL;
@@ -2003,6 +2152,7 @@ struct Glm53Engine {
       uint64_t an[8] = {d_qkv_conv, d_kda_fg, br_va, Kda.A_log, Kda.dt_bias, d_kda_fg, bt_va, (uint64_t)M};
       b70_batch_dispatch(b70, k_kda_ngb, (uint32_t)(M * 64), 1, 1, 16, 1, 1, an, 8, 1);
     }
+    if (prof_sub_active) { b70_batch_submit(b70, 60.0); pa_kda_fgb += now_ms() - tp0; tp0 = now_ms(); b70_batch_begin(b70); }
     if (on_split && on_split(split_ud) != 0) return;
 
     if (save_replay && Kda.replay_decay) {
@@ -2016,9 +2166,25 @@ struct Glm53Engine {
 
     if (is_prefill || pf_slot >= 0) {
       uint64_t s_va = Kda.S_pool + (uint64_t)pf_slot * (64ULL * 16384ULL * 4ULL);
-      uint64_t ad[6] = {d_qkv_conv, d_kda_fg, bt_va, s_va, d_kda_out, (uint64_t)M};
-      if (is_prefill && use_kda_pf8) b70_batch_dispatch(b70, e_kda_pf8, 64 * 16, 1, 1, 1, 1, 1, ad, 6, 1);
-      else                           b70_batch_dispatch(b70, e_kda_pf,  64 * 32, 1, 1, 1, 1, 1, ad, 6, 1);
+      if (is_prefill && use_kda_ch16 && M >= 32 && e_kda_ch16_prep && e_kda_ch16_dpas) {
+        int n_ch = (M + 15) / 16;
+        uint64_t k_dec_va  = d_qkv_raw + (0ULL  << 20);
+        uint64_t q_dec_va  = d_qkv_raw + (16ULL << 20);
+        uint64_t k_updt_va = d_qkv_raw + (32ULL << 20);
+        uint64_t g_end_va  = d_qkv_raw + (48ULL << 20);
+        uint64_t l_kk_va   = d_qkv_raw + (50ULL << 20);
+        uint64_t a_qk_va   = d_qkv_raw + (54ULL << 20);
+        uint64_t ap[11] = {d_qkv_conv, d_kda_fg, bt_va, k_dec_va, q_dec_va, k_updt_va,
+                           g_end_va, l_kk_va, a_qk_va, (uint64_t)M, (uint64_t)n_ch};
+        b70_batch_dispatch(b70, e_kda_ch16_prep, (uint32_t)(64 * n_ch), 1, 1, 1, 1, 1, ap, 11, 1);
+        uint64_t ad[12] = {d_qkv_conv, bt_va, k_dec_va, q_dec_va, k_updt_va, g_end_va,
+                           l_kk_va, a_qk_va, s_va, d_kda_out, (uint64_t)M, (uint64_t)n_ch};
+        b70_batch_dispatch(b70, e_kda_ch16_dpas, 64 * 8, 1, 1, 1, 1, 1, ad, 12, 1);
+      } else {
+        uint64_t ad[6] = {d_qkv_conv, d_kda_fg, bt_va, s_va, d_kda_out, (uint64_t)M};
+        if (is_prefill && use_kda_pf8) b70_batch_dispatch(b70, e_kda_pf8, 64 * 16, 1, 1, 1, 1, 1, ad, 6, 1);
+        else                           b70_batch_dispatch(b70, e_kda_pf,  64 * 32, 1, 1, 1, 1, 1, ad, 6, 1);
+      }
     } else {
       uint64_t ad[7] = {d_qkv_conv, d_kda_fg, bt_va, Kda.S_pool, slot_ids_va, d_kda_out, (uint64_t)M};
       b70_batch_dispatch(b70, k_kda_dec, 64 * 8, 1, 1, 16, 1, 1, ad, 7, 1);
@@ -2026,7 +2192,9 @@ struct Glm53Engine {
 
     uint64_t ao[5] = {d_kda_out, d_kda_g, Kda.o_norm, d_kda_of16, (uint64_t)M};
     b70_batch_dispatch(b70, k_kda_onorm, (uint32_t)(M * 64), 1, 1, 16, 1, 1, ao, 5, 1);
-    emit_exl3(d_kda_of16, Kda.o_proj, y_out_f32, false, M, 0, 0, d_qkv_raw, 96ULL << 20);
+    if (prof_sub_active) { b70_batch_submit(b70, 60.0); pa_kda_del += now_ms() - tp0; tp0 = now_ms(); b70_batch_begin(b70); }
+    emit_exl3(d_kda_of16, Kda.o_proj, y_out_f32, false, M, 0, 0, d_qkv_raw, 96ULL << 20, pv_op);
+    if (prof_sub_active) { b70_batch_submit(b70, 60.0); pa_kda_op += now_ms() - tp0; b70_batch_begin(b70); }
   }
 
   // DSA/MLA Attention Sublayer (works for Layers 3,7..43 AND MTP Layer 45; prefill + decode + multi-slot!)
@@ -2035,25 +2203,31 @@ struct Glm53Engine {
                      const int *slot_ids_h, const int *pos_ids_h, const int *kv_bases_h,
                      uint64_t slot_ids_va, uint64_t pos_ids_va,
                      int (*on_split)(void *) = nullptr, void *split_ud = nullptr,
-                     bool save_replay = false)
+                     bool save_replay = false, uint64_t pv_base = 0)
   {
+    uint64_t pv_qa  = pv_base ? (pv_base + (0ULL  << 20)) : 0ULL;
+    uint64_t pv_qb  = pv_base ? (pv_base + (12ULL << 20)) : 0ULL;
+    uint64_t pv_kva = pv_base ? (pv_base + (60ULL << 20)) : 0ULL;
+    uint64_t pv_wqb = pv_base ? (pv_base + (64ULL << 20)) : 0ULL;
+    uint64_t pv_op  = pv_base ? (pv_base + (76ULL << 20)) : 0ULL;
     // Alias KDA + split-K buffers cleanly (KDA and DSA never run simultaneously; d_part0/1 are unused in step 5!)
     uint64_t q_full_f16  = d_qkv_raw;                          // [M, 64, 256] FP16 (32 MiB max)
     uint64_t q_abs_f16   = d_qkv_raw  + (32ULL << 20);         // [M, 64, 512] FP16 (64 MiB max)
     uint64_t o_lat_f16   = d_qkv_conv;                         // [M, 64, 512] FP16 (64 MiB max)
     uint64_t o_heads_f16 = d_qkv_conv + (64ULL << 20);         // [M, 64, 256] FP16 (32 MiB max)
-    // d_part0 (100 MiB) holds 128 * 64 * 2064 * 4 = 64.5 MiB; d_kda_fg (contiguous 64 MiB) holds mla_p_f16 (32.25 MiB)!
-    constexpr int MLA_S  = 128;
+    // d_part0 (100 MiB) holds up to 128 * 64 * 2064 * 4 = 64.5 MiB; d_kda_fg (64 MiB) holds mla_p_f16!
+    const int MLA_S      = pf_mla_s;
     uint64_t mla_scores  = d_part0;
     uint64_t mla_p_f16   = d_kda_fg;
 
     // 1. Q_a -> RMSNorm -> Q_b -> Absorb Q_abs = Q_b @ W_uk_T (d_kda_fg 64 MiB is free before step 5!)
-    emit_exl3(x_norm_f16, D.q_a, d_dsa_qlora_f32, false, M, 0, 0, d_kda_fg, 64ULL << 20);
+    double tdp0 = prof_sub_active ? now_ms() : 0.0;
+    emit_exl3(x_norm_f16, D.q_a, d_dsa_qlora_f32, false, M, 0, 0, d_kda_fg, 64ULL << 20, pv_qa);
     {
       uint64_t an[6] = {d_dsa_qlora_f32, D.q_a_ln, d_dsa_qlora_f16, (uint64_t)M, 1536ULL, f32_u64(1e-5f)};
       b70_batch_dispatch(b70, k_rmsnorm, (uint32_t)M, 1, 1, 16, 1, 1, an, 6, 1);
     }
-    emit_exl3(d_dsa_qlora_f16, D.q_b, q_full_f16, true, M, 0, 0, d_kda_fg, 64ULL << 20);
+    emit_exl3(d_dsa_qlora_f16, D.q_b, q_full_f16, true, M, 0, 0, d_kda_fg, 64ULL << 20, pv_qb);
     {
       uint64_t ah[6] = {D.W_uk_T, q_full_f16, q_abs_f16, (uint64_t)M, 256ULL, 512ULL};
       uint32_t gx = (uint32_t)(64 * (512 / 32) * ((M + 31) / 32));
@@ -2061,7 +2235,7 @@ struct Glm53Engine {
     }
 
     // 2. KV_a -> RMSNorm -> store Group-32 Q8_0 into kv_cache + kv_sc
-    emit_exl3(x_norm_f16, D.kv_a, d_dsa_kv_raw, false, M, 0, 0, d_kda_fg, 64ULL << 20);
+    emit_exl3(x_norm_f16, D.kv_a, d_dsa_kv_raw, false, M, 0, 0, d_kda_fg, 64ULL << 20, pv_kva);
     if (is_prefill) {
       std::vector<int> s_zero((size_t)M, 0), p_seq((size_t)M);
       for (int m = 0; m < M; ++m) p_seq[(size_t)m] = pf_pos_start + m;
@@ -2119,12 +2293,13 @@ struct Glm53Engine {
 
     if (need_sparse) {
       // wq_b [1536 -> 4096] -> dsa_idx_q_fwht -> d_dsa_idx_q [M, 32, 128] FP16
-      emit_exl3(d_dsa_qlora_f16, D.wq_b, d_y_tmp, false, M, 0, 0, d_kda_fg, 64ULL << 20);
+      emit_exl3(d_dsa_qlora_f16, D.wq_b, d_y_tmp, false, M, 0, 0, d_kda_fg, 64ULL << 20, pv_wqb);
       uint64_t aiq[3] = {d_y_tmp, d_dsa_idx_q, (uint64_t)M};
       b70_batch_dispatch(b70, k_idx_q, (uint32_t)(M * 32), 1, 1, 16, 1, 1, aiq, 3, 1);
       // weights_proj [32, 4096] * (32^-0.5 * 128^-0.5 = 1/64 = 0.015625f)
       emit_f16_gemm(D.weights_proj, x_norm_f16, d_dsa_idx_w, M, H_DIM, 32, 0, 0, 0.015625f, 1);
     }
+    if (prof_sub_active) { b70_batch_submit(b70, 60.0); pa_dsa_qkv += now_ms() - tdp0; tdp0 = now_ms(); b70_batch_begin(b70); }
     if (is_prefill && on_split && on_split(split_ud) != 0) return;
 
     // 5. MLA Attention (Absorbed Flash-MLA XMX DPAS Q8_0, 64 heads!)
@@ -2158,6 +2333,7 @@ struct Glm53Engine {
                               (uint64_t)gs, (uint64_t)sc_stride, (uint64_t)SEL_STRIDE};
           b70_batch_dispatch(b70, k_idx_top512, (uint32_t)gs, 1, 1, 16, 1, 1, atop, 7, 1);
         }
+        if (prof_sub_active) { b70_batch_submit(b70, 60.0); pa_dsa_idx += now_ms() - tdp0; tdp0 = now_ms(); b70_batch_begin(b70); }
         for (int sub = 0; sub < gs; sub += MLA_S) {
           int m0 = g0 + sub;
           int ms = std::min(MLA_S, gs - sub);
@@ -2180,8 +2356,10 @@ struct Glm53Engine {
           b70_batch_dispatch(b70, k_mla_sm, (uint32_t)(ms * 64), 1, 1, 16, 1, 1, asm_, 5, 1);
           uint64_t amv[10] = {mla_p_f16, kv_base_va, sc_base_va, sel_va, ns_va, o_sl,
                               (uint64_t)ms, (uint64_t)SEL_STRIDE, (uint64_t)SEL_STRIDE, (uint64_t)is_dense};
-          b70_batch_dispatch(b70, e_mla_val_q8, (uint32_t)(32 * ms), 1, 1, 1, 1, 1, amv, 10, 1);
+          b70_batch_dispatch(b70, (use_mla_val32 && e_mla_val_q8_32) ? e_mla_val_q8_32 : e_mla_val_q8,
+                             (uint32_t)(32 * ms), 1, 1, 1, 1, 1, amv, 10, 1);
         }
+        if (prof_sub_active) { b70_batch_submit(b70, 60.0); pa_dsa_mla += now_ms() - tdp0; tdp0 = now_ms(); b70_batch_begin(b70); }
         if (g0 == 0 && on_split && on_split(split_ud) != 0) return;
       }
     } else {
@@ -2226,7 +2404,8 @@ struct Glm53Engine {
         b70_batch_dispatch(b70, k_mla_sm, (uint32_t)(ms * 64), 1, 1, 16, 1, 1, asm_, 5, 1);
         uint64_t amv[10] = {mla_p_f16, kv_base_va, sc_base_va, d_dsa_sel_idx, ns_va, o_sl,
                             (uint64_t)ms, (uint64_t)SEL_STRIDE, (uint64_t)SEL_STRIDE, (uint64_t)is_dense};
-        b70_batch_dispatch(b70, e_mla_val_q8, (uint32_t)(32 * ms), 1, 1, 1, 1, 1, amv, 10, 1);
+        b70_batch_dispatch(b70, (use_mla_val32 && e_mla_val_q8_32) ? e_mla_val_q8_32 : e_mla_val_q8,
+                           (uint32_t)(32 * ms), 1, 1, 1, 1, 1, amv, 10, 1);
         m0 = m1;
       }
     }
@@ -2237,7 +2416,8 @@ struct Glm53Engine {
       uint32_t gx = (uint32_t)(64 * (256 / 32) * ((M + 31) / 32));
       b70_batch_dispatch(b70, e_mla_hd, gx, 1, 1, 1, 1, 1, ao, 6, 1);
     }
-    emit_exl3(o_heads_f16, D.o_proj, y_out_f32, false, M, 0, 0, d_qkv_raw, 96ULL << 20);
+    emit_exl3(o_heads_f16, D.o_proj, y_out_f32, false, M, 0, 0, d_qkv_raw, 96ULL << 20, pv_op);
+    if (prof_sub_active) { b70_batch_submit(b70, 60.0); pa_dsa_op += now_ms() - tdp0; b70_batch_begin(b70); }
   }
 
   // Emit B70 grouped MoE K=3 wave (MB in {4, 16, 64}) and CSR-accumulate (+=) into y_out_acc!
@@ -2440,7 +2620,102 @@ struct Glm53Engine {
     return 0;
   }
 
-  // Elastic B70 Prefill Workspace Manager:
+  // Sprint 13A: Whole-T One-Shot Pre-VNNI Shared Expert (Dequant ONCE -> B_MAX=2048 XMX 32x32 GEMM!)
+  // Eliminates 91x redundant K=5 trellis dequantization (185 GB across 42 layers) AND runs asynchronously
+  // on idle B70 CCS0 IN PARALLEL with BCS0 ram_b70_e H2D + wave0 NVMe + M4 Metal/SME!
+  int emit_shared_whole_t(const LayerVA &L, uint64_t x_all_f16, uint64_t y_all_f32, int T) {
+    const Exl3MatVA &Wg = L.mlp_gate, &Wu = L.mlp_up, &Wd = L.mlp_down;
+    const int K = Wg.K_dim, FF = Wg.N_dim;
+    const uint64_t W_g_va = d_qkv_raw;
+    const uint64_t W_u_va = d_qkv_raw + (16ULL << 20);
+    const uint64_t W_d_va = d_qkv_raw + (32ULL << 20);
+    const uint64_t xh_g_va = d_xh_blk;
+    const uint64_t xh_u_va = d_xh_blk + (16ULL << 20);
+    constexpr int B_MAX = 2048;
+
+    bool batch_open = false;
+    int in_chunks = 0;
+    auto ensure_open = [&]() {
+      if (!batch_open) { b70_batch_begin(b70); batch_open = true; }
+    };
+    auto flush_async = [&]() -> int {
+      if (!batch_open) return 0;
+      batch_open = false;
+      in_chunks = 0;
+      return (b70_batch_submit_async(b70) == 0) ? 0 : -1;
+    };
+
+    // 1. Dequant gate (16 MiB), up (16 MiB), down (16 MiB) ONCE into d_qkv_raw (48 <= 96 MiB)!
+    const bool can_dir = (use_vnni_direct && e_vnni_fold_n && e_vnni_fold_k && e_gemm_vnni_dir);
+    ensure_open();
+    {
+      int tk_gu = ((K / 16) + 3) / 4;
+      int tk_dn = ((FF / 16) + 3) / 4;
+      uint64_t adg[6] = {Wg.trellis, W_g_va, (uint64_t)K, (uint64_t)FF, 0ULL, (uint64_t)(FF / 16)};
+      b70_batch_dispatch(b70, e_deq_vnni[Wg.bits], (uint32_t)((FF / 16) * tk_gu), 1, 1, 1, 1, 1, adg, 6, 0);
+      uint64_t adu[6] = {Wu.trellis, W_u_va, (uint64_t)K, (uint64_t)FF, 0ULL, (uint64_t)(FF / 16)};
+      b70_batch_dispatch(b70, e_deq_vnni[Wu.bits], (uint32_t)((FF / 16) * tk_gu), 1, 1, 1, 1, 1, adu, 6, 0);
+      uint64_t add[6] = {Wd.trellis, W_d_va, (uint64_t)FF, (uint64_t)K, 0ULL, (uint64_t)(K / 16)};
+      b70_batch_dispatch(b70, e_deq_vnni[Wd.bits], (uint32_t)((K / 16) * tk_dn), 1, 1, 1, 1, 1, add, 6, 1);
+      if (can_dir) {
+        // Fold K-side (suh) on Gate & Up, N-side (svh) on Down in parallel (1 barrier)!
+        uint64_t fg[4] = {W_g_va, Wg.suh, (uint64_t)K,  (uint64_t)FF};
+        uint64_t fu[4] = {W_u_va, Wu.suh, (uint64_t)K,  (uint64_t)FF};
+        uint64_t fd[4] = {W_d_va, Wd.svh, (uint64_t)FF, (uint64_t)K};
+        b70_batch_dispatch(b70, e_vnni_fold_k, (uint32_t)((FF / 16) * (K / 128)), 1, 1, 1, 1, 1, fg, 4, 0);
+        b70_batch_dispatch(b70, e_vnni_fold_k, (uint32_t)((FF / 16) * (K / 128)), 1, 1, 1, 1, 1, fu, 4, 0);
+        b70_batch_dispatch(b70, e_vnni_fold_n, (uint32_t)((K / 128) * (FF / 16)), 1, 1, 1, 1, 1, fd, 4, 1);
+      }
+    }
+
+    // 2. Sweep all T tokens in B_MAX=2048 chunks reusing the 3 pre-VNNI matrices (12 chunks/batch -> ~4 async batches!)
+    for (int off = 0; off < T; off += B_MAX) {
+      int B = std::min(B_MAX, T - off);
+      int Mp = ((B + 31) / 32) * 32;
+      uint64_t x_c  = x_all_f16 + (uint64_t)off * (uint64_t)K * 2ULL;
+      uint64_t ya_c = y_all_f32 + (uint64_t)off * (uint64_t)K * 4ULL;
+      ensure_open();
+      if (can_dir) {
+        uint64_t agg[6] = {x_c, W_g_va, d_part0, (uint64_t)B, (uint64_t)K, (uint64_t)FF};
+        uint64_t agu[6] = {x_c, W_u_va, d_part1, (uint64_t)B, (uint64_t)K, (uint64_t)FF};
+        uint32_t g_gu = (uint32_t)((FF / 32) * ((B + 31) / 32));
+        b70_batch_dispatch(b70, e_gemm_vnni_dir, g_gu, 1, 1, 1, 1, 1, agg, 6, 0);
+        b70_batch_dispatch(b70, e_gemm_vnni_dir, g_gu, 1, 1, 1, 1, 1, agu, 6, 1);
+        uint64_t asw[11] = {d_part0, d_part1, Wg.svh, Wu.svh, Wd.suh, xh_g_va,
+                            (uint64_t)B, (uint64_t)FF, 1ULL, (uint64_t)Mp, 1ULL};
+        b70_batch_dispatch(b70, k_swiglu_hadd, (uint32_t)(Mp * (FF / 128)), 1, 1, 16, 1, 1, asw, 11, 1);
+        uint64_t agd[9] = {xh_g_va, W_d_va, ya_c, (uint64_t)B, (uint64_t)FF, (uint64_t)K,
+                           (uint64_t)Mp, 0ULL, (uint64_t)(K / 16)};
+        b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((K / 32) * (Mp / 32)), 1, 1, 1, 1, 1, agd, 9, 1);
+      } else {
+        // Parallel Gate & Up input Hadamard into disjoint 16 MiB halves of d_xh_blk (32 MiB)!
+        uint64_t ahg[6] = {x_c, Wg.suh, xh_g_va, (uint64_t)B, (uint64_t)K, (uint64_t)Mp};
+        b70_batch_dispatch(b70, e_had, (uint32_t)(Mp * (K / 128)), 1, 1, 1, 1, 1, ahg, 6, 0);
+        uint64_t ahu[6] = {x_c, Wu.suh, xh_u_va, (uint64_t)B, (uint64_t)K, (uint64_t)Mp};
+        b70_batch_dispatch(b70, e_had, (uint32_t)(Mp * (K / 128)), 1, 1, 1, 1, 1, ahu, 6, 1);
+        // Parallel Gate & Up Pure XMX 32x32 GEMM!
+        uint64_t agg[9] = {xh_g_va, W_g_va, d_part0, (uint64_t)B, (uint64_t)K, (uint64_t)FF,
+                           (uint64_t)Mp, 0ULL, (uint64_t)(FF / 16)};
+        b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((FF / 32) * (Mp / 32)), 1, 1, 1, 1, 1, agg, 9, 0);
+        uint64_t agu[9] = {xh_u_va, W_u_va, d_part1, (uint64_t)B, (uint64_t)K, (uint64_t)FF,
+                           (uint64_t)Mp, 0ULL, (uint64_t)(FF / 16)};
+        b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((FF / 32) * (Mp / 32)), 1, 1, 1, 1, 1, agu, 9, 1);
+        // Clamped SwiGLU(10.0) + Down Hadamard -> xh_g_va (zero-pads B..Mp-1!)
+        uint64_t asw[11] = {d_part0, d_part1, Wg.svh, Wu.svh, Wd.suh, xh_g_va,
+                            (uint64_t)B, (uint64_t)FF, 1ULL, (uint64_t)Mp, 1ULL};
+        b70_batch_dispatch(b70, k_swiglu_hadd, (uint32_t)(Mp * (FF / 128)), 1, 1, 16, 1, 1, asw, 11, 1);
+        // Down Pure XMX 32x32 GEMM -> d_part0 -> FWHT128 + svh -> pf_y_acc!
+        uint64_t agd[9] = {xh_g_va, W_d_va, d_part0, (uint64_t)B, (uint64_t)FF, (uint64_t)K,
+                           (uint64_t)Mp, 0ULL, (uint64_t)(K / 16)};
+        b70_batch_dispatch(b70, e_gemm_vnni, (uint32_t)((K / 32) * (Mp / 32)), 1, 1, 1, 1, 1, agd, 9, 1);
+        uint64_t ard[6] = {d_part0, Wd.svh, ya_c, (uint64_t)B, (uint64_t)K, 1ULL};
+        b70_batch_dispatch(b70, e_red, (uint32_t)(B * (K / 128)), 1, 1, 1, 1, 1, ard, 6, 1);
+      }
+
+      if (++in_chunks >= 12) { if (flush_async() != 0) return -1; }
+    }
+    return flush_async();
+  }
   //   T <= PF_SMALL_T (2048): uses permanent 0.12 GiB small workspace -> ZERO B70 expert eviction!
   //   T >  PF_SMALL_T       : temporarily lends tail slots of b70_tr_pool -> reclaimed automatically during decode!
   void setup_pf_workspace(int T) {
@@ -2454,6 +2729,7 @@ struct Glm53Engine {
       pf_mhc_pre      = pf_small_mhc_pre;
       pf_mhc_post     = pf_small_mhc_post;
       pf_mhc_comb     = pf_small_mhc_comb;
+      pf_vnni_cache   = 0;
       b70_active_end  = total_b70_slots;
       pf_lent_start   = -1;
       return;
@@ -2468,7 +2744,8 @@ struct Glm53Engine {
     uint64_t s6 = al256((uint64_t)T * 4ULL * 4ULL);
     uint64_t s7 = al256((uint64_t)T * 4ULL * 4ULL);
     uint64_t s8 = al256((uint64_t)T * 16ULL * 4ULL);
-    uint64_t tot = s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8;
+    uint64_t s9 = (use_dense_pre_vnni && use_vnni_gemm && T >= 16384 && e_deq_vnni[5] && e_gemm_vnni) ? (288ULL << 20) : 0ULL;
+    uint64_t tot = s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9;
     int n_lent = (int)((tot + TR_SLOT_BYTES - 1ULL) / TR_SLOT_BYTES);
     if (n_lent > n_b70_experts) {
       fprintf(stderr, "glm53: elastic prefill T=%d needs %d slots > %d B70 slots!\n", T, n_lent, n_b70_experts);
@@ -2501,9 +2778,11 @@ struct Glm53Engine {
     pf_top_w        = base; base += s5;
     pf_mhc_pre      = base; base += s6;
     pf_mhc_post     = base; base += s7;
-    pf_mhc_comb     = base;
-    fprintf(stderr, "glm53: elastic prefill T=%d lent %d tail B70 slots (%.2f GiB), keeping %d hot B70 experts\n",
-            T, n_lent, (double)n_lent * TR_SLOT_BYTES / (1024.0*1024.0*1024.0), b70_active_end - N_STAGE_B70);
+    pf_mhc_comb     = base; base += s8;
+    pf_vnni_cache   = (s9 > 0) ? base : 0ULL;
+    fprintf(stderr, "glm53: elastic prefill T=%d lent %d tail B70 slots (%.2f GiB), keeping %d hot B70 experts%s\n",
+            T, n_lent, (double)n_lent * TR_SLOT_BYTES / (1024.0*1024.0*1024.0), b70_active_end - N_STAGE_B70,
+            pf_vnni_cache ? " (+288M pre-VNNI)" : "");
   }
 
   int pending_b70_restore_count() const {
@@ -2956,14 +3235,24 @@ struct Glm53Engine {
         if (it == miss_gid_to_slot.end()) {
           auto mi = miss_info[pk.gid];
           int sl = -1;
-          if (spec_scratch && save_replay && M > 1 && mi.first >= 1 && mi.second == 1 && next_spec_scr < NVME_RING_SLOTS) {
-            // Sprint 12C: 1-off speculative draft miss -> chunk 7 scratch slot (ZERO RamLruK3 evictions!)
+          bool is_spec_1off = (spec_scratch && save_replay && M > 1 && mi.first >= 1 && mi.second == 1);
+          bool is_ubc_nodup = (ubc_no_dup && decode_cache && exp_in_ubc_tier[(size_t)pk.gid] && ghost_hits[(size_t)pk.gid] < 2 && mi.second == 1);
+          bool is_ghost_1st = (ghost_admit && ghost_hits[(size_t)pk.gid] == 0 && mi.second == 1);
+          if ((is_spec_1off || is_ubc_nodup || is_ghost_1st) && next_spec_scr < NVME_RING_SLOTS) {
+            // Zero-pollution chunk-7 scratch slot (ZERO RamLruK3 evictions, ZERO slot_hits decay!)
             sl = 7 * 256 + next_spec_scr++;
+            if ((ghost_admit || ubc_no_dup) && !is_spec_1off && ghost_hits[(size_t)pk.gid] < 255) {
+              ghost_hits[(size_t)pk.gid]++;
+            }
           } else {
             int prob_d = (M > 1 && mi.first >= 2 && mi.second == 1) ? 0 : -1;
+            // Sprint 16B: Admit to RamLruK3 with init_h=0 so newly-admitted experts earn >=promo_min_hits
+            // real RAM hits before evicting universal B70 prior experts (stops 530-710 promos/req churn!)
+            uint16_t init_h = 0;
             bool hit = false;
-            sl = lru.lookup_or_evict(pk.gid, hit, prot_slots, 0, prob_d);
+            sl = lru.lookup_or_evict(pk.gid, hit, prot_slots, init_h, prob_d);
             prot_slots.push_back(sl);
+            if (ghost_admit && ghost_hits[(size_t)pk.gid] < 255) ghost_hits[(size_t)pk.gid]++;
           }
           miss_gid_to_slot[pk.gid] = sl;
           pk.ram_sl = sl;
@@ -3104,6 +3393,7 @@ struct Glm53Engine {
               if (old_gid >= 0) {
                 exp_b70_slot[(size_t)old_gid] = -1;
                 b70_slot_gid[(size_t)target_bsl] = -1;
+                if (ghost_admit && ghost_hits[(size_t)old_gid] == 0) ghost_hits[(size_t)old_gid] = 1;
               }
               b70_slot_ref[(size_t)target_bsl] = 0;
               if (b70_has_bcs(b70)) {
@@ -3340,6 +3630,13 @@ struct Glm53Engine {
     }
     stats.ms_lmhead += now_ms() - tl0;
     stats.tokens_done += (uint64_t)M;
+    if (ghost_admit) {
+      ghost_decay_toks += (uint64_t)M;
+      if (ghost_decay_toks >= 512ULL) {
+        ghost_decay_toks = 0;
+        for (uint8_t &g : ghost_hits) g >>= 1;
+      }
+    }
     stats.ms_total += now_ms() - t_all;
     return 0;
   }
@@ -3422,6 +3719,65 @@ struct Glm53Engine {
         std::deque<D2HSlice> d2h_q;
         const bool do_ov_d2h = (L.is_moe && use_x4 && pf_overlap_d2h && T > C_CHUNK);
         const bool do_bcs_d2h = (do_ov_d2h && pf_bcs_d2h && b70_has_bcs(b70) != 0);
+        const bool defer_shared = (L.is_moe && T >= 2048 && use_vnni_gemm && use_shared_whole_t &&
+                                   !(do_ov_d2h && !do_bcs_d2h) &&
+                                   e_deq_vnni[L.mlp_gate.bits] && e_deq_vnni[L.mlp_up.bits] &&
+                                   e_deq_vnni[L.mlp_down.bits] && e_gemm_vnni);
+        const bool prof_this_l = (prof_attn != 0 && T >= 16384 && (l == 0 || l == 3 || l == 4));
+        double pa_mhc1 = 0, pa_mhc2 = 0, pa_mlp = 0, pa_rt = 0, pa_d2h = 0;
+        if (prof_this_l) {
+          prof_sub_active = true;
+          pa_kda_qkv = pa_kda_fgb = pa_kda_del = pa_kda_op = 0;
+          pa_dsa_qkv = pa_dsa_idx = pa_dsa_mla = pa_dsa_op = 0;
+        }
+        // Sprint 13B + 16: Pre-dequantize & fold (suh*H128, H128*svh) KDA/DSA EXL3 projections ONCE into pf_vnni_cache!
+        if (pf_vnni_cache != 0) {
+          const bool can_dir = (use_vnni_direct && e_vnni_fold_n && e_vnni_fold_k && e_gemm_vnni_dir && e_gemm_vnni_dir16);
+          b70_batch_begin(b70);
+          auto emit_pd = [&](const Exl3MatVA &W, uint64_t dst_va, int fl) {
+            int tot_nt = W.N_dim / 16;
+            int tk_blks = ((W.K_dim / 16) + 3) / 4;
+            uint64_t adq[6] = {W.trellis, dst_va, (uint64_t)W.K_dim, (uint64_t)W.N_dim, 0ULL, (uint64_t)tot_nt};
+            b70_batch_dispatch(b70, e_deq_vnni[W.bits], (uint32_t)(tot_nt * tk_blks), 1, 1, 1, 1, 1, adq, 6, fl);
+          };
+          auto emit_fn = [&](const Exl3MatVA &W, uint64_t dst_va, int fl) {
+            uint64_t a[4] = {dst_va, W.svh, (uint64_t)W.K_dim, (uint64_t)W.N_dim};
+            b70_batch_dispatch(b70, e_vnni_fold_n, (uint32_t)((W.N_dim / 128) * (W.K_dim / 16)), 1, 1, 1, 1, 1, a, 4, fl);
+          };
+          auto emit_fk = [&](const Exl3MatVA &W, uint64_t dst_va, int fl) {
+            uint64_t a[4] = {dst_va, W.suh, (uint64_t)W.K_dim, (uint64_t)W.N_dim};
+            b70_batch_dispatch(b70, e_vnni_fold_k, (uint32_t)((W.N_dim / 16) * (W.K_dim / 128)), 1, 1, 1, 1, 1, a, 4, fl);
+          };
+          if (!L.is_dsa) {
+            emit_pd(L.kda.qkv_proj, pf_vnni_cache, 0);
+            emit_pd(L.kda.o_proj,   pf_vnni_cache + (192ULL << 20), 1);
+            if (can_dir) {
+              emit_fn(L.kda.qkv_proj, pf_vnni_cache, 0);
+              emit_fn(L.kda.o_proj,   pf_vnni_cache + (192ULL << 20), 1);
+              emit_fk(L.kda.qkv_proj, pf_vnni_cache, 0);
+              emit_fk(L.kda.o_proj,   pf_vnni_cache + (192ULL << 20), 1);
+            }
+          } else {
+            emit_pd(L.dsa.q_a,    pf_vnni_cache + (0ULL  << 20), 0);
+            emit_pd(L.dsa.q_b,    pf_vnni_cache + (12ULL << 20), 0);
+            emit_pd(L.dsa.kv_a,   pf_vnni_cache + (60ULL << 20), 0);
+            emit_pd(L.dsa.wq_b,   pf_vnni_cache + (64ULL << 20), 0);
+            emit_pd(L.dsa.o_proj, pf_vnni_cache + (76ULL << 20), 1);
+            if (can_dir) {
+              emit_fn(L.dsa.q_a,    pf_vnni_cache + (0ULL  << 20), 0);
+              emit_fn(L.dsa.q_b,    pf_vnni_cache + (12ULL << 20), 0);
+              emit_fn(L.dsa.kv_a,   pf_vnni_cache + (60ULL << 20), 0);
+              emit_fn(L.dsa.wq_b,   pf_vnni_cache + (64ULL << 20), 0);
+              emit_fn(L.dsa.o_proj, pf_vnni_cache + (76ULL << 20), 1);
+              emit_fk(L.dsa.q_a,    pf_vnni_cache + (0ULL  << 20), 0);
+              emit_fk(L.dsa.q_b,    pf_vnni_cache + (12ULL << 20), 0);
+              emit_fk(L.dsa.kv_a,   pf_vnni_cache + (60ULL << 20), 0);
+              emit_fk(L.dsa.wq_b,   pf_vnni_cache + (64ULL << 20), 0);
+              emit_fk(L.dsa.o_proj, pf_vnni_cache + (76ULL << 20), 1);
+            }
+          }
+          if (b70_batch_submit_async(b70) != 0) { release_pf_workspace(); return -1; }
+        }
         uint32_t bcs_prev_seq = 0u;
         size_t bcs_prev_off = 0, bcs_prev_len = 0;
         int unpacked_rows = 0;
@@ -3465,6 +3821,8 @@ struct Glm53Engine {
           return 0;
         };
 
+        const bool defer_dense_mlp = (!L.is_moe && pf_vnni_cache != 0 && use_vnni_gemm &&
+                                      e_deq_vnni[L.mlp_gate.bits] && e_gemm_vnni);
         for (int c0 = 0; c0 < T; c0 += C_CHUNK) {
           int C = std::min(C_CHUNK, T - c0);
           // Sprint 11C: Apply deferred Layer (l-1) cold q4 unpack + mHC FFN post-apply for [c0..c0+H2D_GRP)!
@@ -3494,22 +3852,16 @@ struct Glm53Engine {
           int (*cb_fn)(void *) = split5 ? +do_split_cb : nullptr;
           b70_batch_begin(b70);
           // Fat Batch 1: mHC attn pre + (KDA qkv_proj 7.55ms OR DSA q_a..wq_b 7.6ms!)
-          {
-            uint64_t a1[5] = {pf_streams_bf16, d_mhc_xf16, d_mhc_sq, (uint64_t)c0, (uint64_t)C};
-            b70_batch_dispatch(b70, k_mhc_bf2h, (uint32_t)C, 1, 1, 16, 1, 1, a1, 5, 1);
-            emit_f16_gemm(L.hc_attn.fn_f16, d_mhc_xf16, d_mhc_mixp, C, HC_DIM, 24, 0, 0, 1.0f, 8);
-            uint64_t a2[9] = {d_mhc_mixp, d_mhc_sq, L.hc_attn.base, L.hc_attn.scale,
-                              d_mhc_pre, d_mhc_post, d_mhc_comb, (uint64_t)C, 8ULL};
-            b70_batch_dispatch(b70, k_mhc_sink, (uint32_t)C, 1, 1, 16, 1, 1, a2, 9, 1);
-            uint64_t a3[6] = {pf_streams_bf16, d_mhc_pre, L.input_ln, d_x_norm, (uint64_t)c0, (uint64_t)C};
-            b70_batch_dispatch(b70, k_mhc_coll, (uint32_t)C, 1, 1, 16, 1, 1, a3, 6, 1);
-          }
+          double t_pa = prof_this_l ? now_ms() : 0.0;
+          emit_mhc_pre_bf16(L.hc_attn, L.input_ln, d_mhc_pre, d_mhc_post, d_mhc_comb, d_x_norm, c0, C);
+          if (prof_this_l) { b70_batch_submit(b70, 60.0); pa_mhc1 += now_ms() - t_pa; b70_batch_begin(b70); }
           // Fat Batches 1 -> 2 -> 3 inside emit_kda_attn / emit_dsa_attn (each >= 4.1 ms >> 2.0 ms D2H!)
           if (!L.is_dsa) {
-            emit_kda_attn(L, d_x_norm, d_y_tmp, C, true, slot, 0, false, cb_fn, &sctx);
+            emit_kda_attn(L, d_x_norm, d_y_tmp, C, true, slot, 0, false, cb_fn, &sctx,
+                          pf_vnni_cache, pf_vnni_cache ? (pf_vnni_cache + (192ULL << 20)) : 0ULL);
           } else {
             emit_dsa_attn(L.dsa, d_x_norm, d_y_tmp, C, true, slot, pos0 + c0, kv_base,
-                          nullptr, nullptr, nullptr, 0, 0, cb_fn, &sctx);
+                          nullptr, nullptr, nullptr, 0, 0, cb_fn, &sctx, false, pf_vnni_cache);
           }
           if (sctx.err != 0) { release_pf_workspace(); return -1; }
           if (split5) {
@@ -3517,37 +3869,39 @@ struct Glm53Engine {
             b70_batch_begin(b70);
           }
           // Fat Batch 4: mHC attn post + mHC FFN pre + Shared Expert (4.60 ms >> 2.0 ms D2H!)
+          if (prof_this_l) t_pa = now_ms();
           {
             uint64_t ap[8] = {pf_streams_bf16, d_y_tmp, d_y_tmp, d_mhc_post, d_mhc_comb,
                               (uint64_t)c0, (uint64_t)C, 0ULL};
             b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 64), 1, 1, 16, 1, 1, ap, 8, 1);
           }
           {
-            uint64_t a1[5] = {pf_streams_bf16, d_mhc_xf16, d_mhc_sq, (uint64_t)c0, (uint64_t)C};
-            b70_batch_dispatch(b70, k_mhc_bf2h, (uint32_t)C, 1, 1, 16, 1, 1, a1, 5, 1);
-            emit_f16_gemm(L.hc_ffn.fn_f16, d_mhc_xf16, d_mhc_mixp, C, HC_DIM, 24, 0, 0, 1.0f, 8);
-            uint64_t dst_pre  = L.is_moe ? (pf_mhc_pre  + (uint64_t)c0 * 4ULL * 4ULL)  : d_mhc_pre;
-            uint64_t dst_post = L.is_moe ? (pf_mhc_post + (uint64_t)c0 * 4ULL * 4ULL)  : d_mhc_post;
-            uint64_t dst_comb = L.is_moe ? (pf_mhc_comb + (uint64_t)c0 * 16ULL * 4ULL) : d_mhc_comb;
-            uint64_t a2[9] = {d_mhc_mixp, d_mhc_sq, L.hc_ffn.base, L.hc_ffn.scale,
-                              dst_pre, dst_post, dst_comb, (uint64_t)C, 8ULL};
-            b70_batch_dispatch(b70, k_mhc_sink, (uint32_t)C, 1, 1, 16, 1, 1, a2, 9, 1);
-            uint64_t dst_xn = L.is_moe ? (pf_x_norm + (uint64_t)c0 * H_DIM * 2ULL) : d_x_norm;
-            uint64_t a3[6] = {pf_streams_bf16, dst_pre, L.post_ln, dst_xn, (uint64_t)c0, (uint64_t)C};
-            b70_batch_dispatch(b70, k_mhc_coll, (uint32_t)C, 1, 1, 16, 1, 1, a3, 6, 1);
+            const bool save_ffn_pf = (L.is_moe || defer_dense_mlp);
+            uint64_t dst_pre  = save_ffn_pf ? (pf_mhc_pre  + (uint64_t)c0 * 4ULL * 4ULL)  : d_mhc_pre;
+            uint64_t dst_post = save_ffn_pf ? (pf_mhc_post + (uint64_t)c0 * 4ULL * 4ULL)  : d_mhc_post;
+            uint64_t dst_comb = save_ffn_pf ? (pf_mhc_comb + (uint64_t)c0 * 16ULL * 4ULL) : d_mhc_comb;
+            uint64_t dst_xn   = save_ffn_pf ? (pf_x_norm   + (uint64_t)c0 * H_DIM * 2ULL) : d_x_norm;
+            emit_mhc_pre_bf16(L.hc_ffn, L.post_ln, dst_pre, dst_post, dst_comb, dst_xn, c0, C);
           }
+          if (prof_this_l) { b70_batch_submit(b70, 60.0); pa_mhc2 += now_ms() - t_pa; t_pa = now_ms(); b70_batch_begin(b70); }
 
           if (!L.is_moe) {
-            emit_exl3_swiglu_mlp(d_x_norm, L.mlp_gate, L.mlp_up, L.mlp_down, d_y_tmp, C, d_qkv_raw, 96ULL << 20);
-            uint64_t ap[8] = {pf_streams_bf16, d_y_tmp, d_y_tmp, d_mhc_post, d_mhc_comb,
-                              (uint64_t)c0, (uint64_t)C, 0ULL};
-            b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 64), 1, 1, 16, 1, 1, ap, 8, 1);
-            if (b70_batch_submit_async(b70) != 0) { release_pf_workspace(); return -1; }
+            if (!defer_dense_mlp) {
+              emit_exl3_swiglu_mlp(d_x_norm, L.mlp_gate, L.mlp_up, L.mlp_down, d_y_tmp, C, d_qkv_raw, 96ULL << 20);
+              uint64_t ap[8] = {pf_streams_bf16, d_y_tmp, d_y_tmp, d_mhc_post, d_mhc_comb,
+                                (uint64_t)c0, (uint64_t)C, 0ULL};
+              b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 64), 1, 1, 16, 1, 1, ap, 8, 1);
+            }
+            if (prof_this_l) { b70_batch_submit(b70, 60.0); pa_mlp += now_ms() - t_pa; }
+            else if (b70_batch_submit_async(b70) != 0) { release_pf_workspace(); return -1; }
           } else {
             uint64_t xn_c = pf_x_norm + (uint64_t)c0 * H_DIM * 2ULL;
             uint64_t ya_c = pf_y_acc  + (uint64_t)c0 * H_DIM * 4ULL;
-            // Shared expert finishes Fat Batch 4! (d_qkv_raw 96 MiB is free during MLP!)
-            emit_exl3_swiglu_mlp(xn_c, L.mlp_gate, L.mlp_up, L.mlp_down, ya_c, C, d_qkv_raw, 96ULL << 20);
+            // Shared expert: either inline per chunk OR deferred to Sprint 13A Whole-T VNNI || BCS0!
+            if (!defer_shared) {
+              emit_exl3_swiglu_mlp(xn_c, L.mlp_gate, L.mlp_up, L.mlp_down, ya_c, C, d_qkv_raw, 96ULL << 20);
+            }
+            if (prof_this_l) { b70_batch_submit(b70, 60.0); pa_mlp += now_ms() - t_pa; t_pa = now_ms(); b70_batch_begin(b70); }
             if (split5) {
               if (submit_sub() != 0) { release_pf_workspace(); return -1; }
               b70_batch_begin(b70);
@@ -3562,6 +3916,7 @@ struct Glm53Engine {
               uint64_t ax4[3] = {xn_c, pf_q4 + (uint64_t)c0 * XPORT4_BYTES, (uint64_t)C};
               b70_batch_dispatch(b70, k_x4_pack, (uint32_t)(C * 128), 1, 1, 16, 1, 1, ax4, 3, 0);
             }
+            if (prof_this_l) { b70_batch_submit(b70, 60.0); pa_rt += now_ms() - t_pa; t_pa = now_ms(); b70_batch_begin(b70); }
             if (do_bcs_d2h) {
               if (b70_batch_submit_async(b70) != 0) { release_pf_workspace(); return -1; }
               uint32_t cur_seq = b70_ccs_seq(b70);
@@ -3616,7 +3971,63 @@ struct Glm53Engine {
             }
           }
         }
+        // Sprint 14C Pass B: L0..L2 Dense MLP dequanted ONCE into 288 MiB pf_vnni_cache (eliminates 91x K=4 dequant!)
+        if (defer_dense_mlp) {
+          double t_dmlp = prof_this_l ? now_ms() : 0.0;
+          b70_batch_begin(b70);
+          auto emit_dpd = [&](const Exl3MatVA &W, uint64_t dst_va, int fl) {
+            int tot_nt = W.N_dim / 16;
+            int tk_blks = ((W.K_dim / 16) + 3) / 4;
+            uint64_t adq[6] = {W.trellis, dst_va, (uint64_t)W.K_dim, (uint64_t)W.N_dim, 0ULL, (uint64_t)tot_nt};
+            b70_batch_dispatch(b70, e_deq_vnni[W.bits], (uint32_t)(tot_nt * tk_blks), 1, 1, 1, 1, 1, adq, 6, fl);
+          };
+          const uint64_t pv_g = pf_vnni_cache;
+          const uint64_t pv_u = pf_vnni_cache + (96ULL << 20);
+          const uint64_t pv_d = pf_vnni_cache + (192ULL << 20);
+          emit_dpd(L.mlp_gate, pv_g, 0);
+          emit_dpd(L.mlp_up,   pv_u, 0);
+          emit_dpd(L.mlp_down, pv_d, 1);
+          if (use_vnni_direct && e_vnni_fold_n && e_vnni_fold_k && e_gemm_vnni_dir) {
+            uint64_t fg[4] = {pv_g, L.mlp_gate.suh, (uint64_t)L.mlp_gate.K_dim, (uint64_t)L.mlp_gate.N_dim};
+            uint64_t fu[4] = {pv_u, L.mlp_up.suh,   (uint64_t)L.mlp_up.K_dim,   (uint64_t)L.mlp_up.N_dim};
+            uint64_t fd[4] = {pv_d, L.mlp_down.svh, (uint64_t)L.mlp_down.K_dim, (uint64_t)L.mlp_down.N_dim};
+            b70_batch_dispatch(b70, e_vnni_fold_k, (uint32_t)((L.mlp_gate.N_dim / 16) * (L.mlp_gate.K_dim / 128)), 1, 1, 1, 1, 1, fg, 4, 0);
+            b70_batch_dispatch(b70, e_vnni_fold_k, (uint32_t)((L.mlp_up.N_dim   / 16) * (L.mlp_up.K_dim   / 128)), 1, 1, 1, 1, 1, fu, 4, 0);
+            b70_batch_dispatch(b70, e_vnni_fold_n, (uint32_t)((L.mlp_down.N_dim / 128) * (L.mlp_down.K_dim / 16)), 1, 1, 1, 1, 1, fd, 4, 1);
+          }
+          if (b70_batch_submit_async(b70) != 0) { release_pf_workspace(); return -1; }
+          int in_b = 0;
+          for (int c0 = 0; c0 < T; c0 += C_CHUNK) {
+            int C = std::min(C_CHUNK, T - c0);
+            if (in_b == 0) b70_batch_begin(b70);
+            uint64_t xn_c = pf_x_norm + (uint64_t)c0 * H_DIM * 2ULL;
+            emit_exl3_swiglu_mlp(xn_c, L.mlp_gate, L.mlp_up, L.mlp_down, d_y_tmp, C, 0, 0, pv_g, pv_u, pv_d);
+            uint64_t ap[8] = {pf_streams_bf16, d_y_tmp, d_y_tmp,
+                              pf_mhc_post + (uint64_t)c0 * 4ULL * 4ULL,
+                              pf_mhc_comb + (uint64_t)c0 * 16ULL * 4ULL,
+                              (uint64_t)c0, (uint64_t)C, 0ULL};
+            b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 64), 1, 1, 16, 1, 1, ap, 8, 1);
+            if (++in_b >= 4 || c0 + C >= T) {
+              in_b = 0;
+              if (b70_batch_submit_async(b70) != 0) { release_pf_workspace(); return -1; }
+            }
+          }
+          if (prof_this_l) {
+            b70_batch_wait(b70, 60.0);
+            pa_mlp += now_ms() - t_dmlp;
+          }
+        }
         double ta_dt = now_ms() - ta0;
+        if (prof_this_l) {
+          prof_sub_active = false;
+          if (!L.is_dsa) {
+            fprintf(stderr, "glm53: ATTN_PROF L%d(KDA%s) tot=%.0fms | mhc1=%.0f qkv=%.0f fgb=%.0f del=%.0f op=%.0f mhc2=%.0f mlp=%.0f rt=%.0f\n",
+                    l, L.is_moe ? "+MoE" : "+Dense", ta_dt, pa_mhc1, pa_kda_qkv, pa_kda_fgb, pa_kda_del, pa_kda_op, pa_mhc2, pa_mlp, pa_rt);
+          } else {
+            fprintf(stderr, "glm53: ATTN_PROF L%d(DSA) tot=%.0fms | mhc1=%.0f qkv=%.0f idx=%.0f mla=%.0f op=%.0f mhc2=%.0f mlp=%.0f rt=%.0f\n",
+                    l, ta_dt, pa_mhc1, pa_dsa_qkv, pa_dsa_idx, pa_dsa_mla, pa_dsa_op, pa_mhc2, pa_mlp, pa_rt);
+          }
+        }
         stats.ms_b70_attn += ta_dt;
         pp_attn += ta_dt;
         pend_h2d.active = false;
@@ -3711,7 +4122,7 @@ struct Glm53Engine {
               double tb = use_bcs_sched
                   ? std::max(b70_comp_ms, ram_usb_ms + (double)k * 15.6)
                   : (b70_comp_ms + (double)k * 18.2);
-              double tm = (double)((n_ram_h - kr) + (n_cold - k)) * 1.5
+              double tm = (double)((n_ram_h - kr) + (n_cold - k)) * pf_m4_ovh_ms
                         + (double)(r_rm4 + (tot_cold_r - pref_r[(size_t)k])) * (pf_m4_ms_kt * 1e-3);
               double mx = (tb > tm) ? tb : tm;
               if (mx < best_t) { best_t = mx; best_kr = kr; best_k = k; }
@@ -3989,22 +4400,28 @@ struct Glm53Engine {
           return 0;
         };
 
-        // Sprint 8D: When Wave 0 skips B70 (wave_b70[0].empty()), defer b70_hot_e INTO Wave 0 AFTER submitting
-        // Wave-0 Metal+AMX and spawning Wave-1 NVMe reader -> overlaps 100% of b70_hot_e (9.8 s) + Wave-1 NVMe!
-        const bool hot_deferred = (!b70_hot_e.empty() && !nvme_cold_e.empty() && wave_b70[0].empty());
-        if (!hot_deferred && !b70_hot_e.empty()) {
-          double tm_b70 = now_ms();
-          std::vector<std::pair<int, int>> hot_list;
-          hot_list.reserve(b70_hot_e.size());
-          for (int e : b70_hot_e) hot_list.push_back({exp_b70_slot[(size_t)(base_gid + e)], e});
-          if (run_b70_experts(hot_list, true) != 0) { if (wave0_reader.joinable()) wave0_reader.join(); return -1; }
-          double d_hot = now_ms() - tm_b70;
-          stats.ms_b70_moe += d_hot;
-          pp_b70hot += d_hot;
+        // Sprint 13B: Launch Whole-T Pre-VNNI Shared Expert ASYNC (8 batches << 24 BB slots -> 0.5 ms CPU!)
+        // THEN immediately upload ram_b70_e over BCS0 (100-175 ms!) IN 100% HARDWARE PARALLEL WITH CCS0's
+        // 98 ms Shared Expert + wave0 NVMe + M4 Metal/SME! Only AFTER ram_b70_e BCS0 finishes do we enqueue
+        // b70_hot_e & ram_b70_e compute (so BB ring NEVER stalls on Shared Expert)!
+        if (defer_shared) {
+          double tsh0 = now_ms();
+          if (emit_shared_whole_t(L, pf_x_norm, pf_y_acc, T) != 0) {
+            if (wave0_reader.joinable()) wave0_reader.join();
+            release_pf_workspace(); return -1;
+          }
+          if (prof_this_l) {
+            b70_batch_wait(b70, 60.0);
+            fprintf(stderr, "glm53: SHARED_WHOLE_T L%d T=%d wall=%.0fms\n", l, T, now_ms() - tsh0);
+          }
+          double d_sh = now_ms() - tsh0;
+          stats.ms_b70_moe += d_sh;
+          pp_b70hot += d_sh;
         }
+
+        const bool hot_deferred = (!b70_hot_e.empty() && !nvme_cold_e.empty() && wave_b70[0].empty());
         uint32_t ccs_bank_seq[2] = {0u, 0u};
-        // Sprint 11D: Upload top heavy RAM SLRU experts (<= 14) via BCS0 IN PARALLEL with wave0_reader + b70_hot_e!
-        // Reuses idle Bank 2 of nvme_ring (0 extra RAM) and staging Bank 1 (or Bank 0 + Bank 1 if > 7)!
+        // Sprint 11D + 13B: Upload top heavy RAM SLRU experts (<= 14) via BCS0 IN PARALLEL with Shared Expert + wave0!
         if (!ram_b70_e.empty()) {
           double trb0 = now_ms();
           alignas(64) uint8_t rb_sc[N_STAGE_BANK * SC_BYTES_PER_EXP];
@@ -4063,12 +4480,23 @@ struct Glm53Engine {
           stats.ms_b70_moe += d_rb;
           pp_wb70 += d_rb;
         }
+        if (!hot_deferred && !b70_hot_e.empty()) {
+          double tm_b70 = now_ms();
+          std::vector<std::pair<int, int>> hot_list;
+          hot_list.reserve(b70_hot_e.size());
+          for (int e : b70_hot_e) hot_list.push_back({exp_b70_slot[(size_t)(base_gid + e)], e});
+          if (run_b70_experts(hot_list, true) != 0) { if (wave0_reader.joinable()) wave0_reader.join(); return -1; }
+          double d_hot = now_ms() - tm_b70;
+          stats.ms_b70_moe += d_hot;
+          pp_b70hot += d_hot;
+        }
         double tw0j = now_ms();
         if (wave0_reader.joinable()) wave0_reader.join();
         pp_w0j += now_ms() - tw0j;
 
         // Stream NVMe cold experts in TRIPLE-buffered 16-expert heavy+light waves (3 banks of nvme_ring)!
         // Bank (w+1)%3 was last used by Wave w-2 (already finished on Metal+AMX -> ZERO wnvmej Metal stall!)
+        std::vector<int> pf_evict_ram_gids;
         if (!nvme_cold_e.empty()) {
           std::thread next_reader;
           alignas(64) uint8_t sc_pack[N_STAGE_B70 * SC_BYTES_PER_EXP];
@@ -4087,6 +4515,7 @@ struct Glm53Engine {
               ? std::min(16, (n_empty_b70 + rem_layers - 1) / rem_layers + 1) : 0;
           int pf_b70_filled = 0;
           bool pf_b70_bcs_used = false;
+          size_t pf_ram_fill_idx = 0;
 
           for (int w = 0; w < n_waves; ++w) {
             int cur_bank  = w % N_BANKS;
@@ -4236,23 +4665,21 @@ struct Glm53Engine {
               pp_wb70 += d_wb;
             }
 
-            // Sprint 12I: Stream up to 3 prompt-hot cold experts/wave over idle BCS0 (hidden behind next_reader NVMe!)
+            // Sprint 13A Smart Empty-Slot Idle-BCS0 B70 Refill (0.00s extra TTFT; hidden behind next_reader NVMe!):
+            // 1) First promote ram_hit_e (already top-3184 ranked AND hit on this prompt -> 0 NVMe, high reuse!)
+            // 2) Then cold wm experts ONLY if exp_pairs[e].size() >= 2 (no 1-hit junk!)
+            // Use b70_slot_ref = 1 so decode dyn_promo rapidly replaces any non-repeating expert!
             if (do_pf_b70_fill && nb == 0 && pf_b70_filled < layer_fill_cap && (w + 1 < n_waves || n_empty_b70 > 0)) {
               const int wave_cap = (w + 1 < n_waves) ? 3 : 1;
               int w_done = 0;
-              for (int j = 0; j < nm && w_done < wave_cap && pf_b70_filled < layer_fill_cap; ++j) {
-                int e = wm[(size_t)j];
-                int gid = base_gid + e;
-                if (exp_b70_slot[(size_t)gid] >= 0) continue;
+              auto promote_empty_b70 = [&](int gid, const uint8_t *trp, bool from_ram) -> bool {
+                if (exp_b70_slot[(size_t)gid] >= 0 || n_empty_b70 <= 0) return false;
                 int target_bsl = -1;
-                if (n_empty_b70 > 0) {
-                  for (int s = N_STAGE_B70; s < b70_active_end; ++s) {
-                    if (b70_slot_gid[(size_t)s] < 0) { target_bsl = s; break; }
-                  }
+                for (int s = N_STAGE_B70; s < b70_active_end; ++s) {
+                  if (b70_slot_gid[(size_t)s] < 0) { target_bsl = s; break; }
                 }
-                if (target_bsl < 0) break;
+                if (target_bsl < 0) return false;
                 n_empty_b70--;
-                const uint8_t *trp = nvme_ring + (size_t)(cur_bank * HALF + j) * TR_SLOT_BYTES;
                 b70_bcs_h2d_pair_nowait(
                     b70,
                     b70_sc_pool + (uint64_t)target_bsl * SC_BYTES_PER_EXP,
@@ -4261,12 +4688,26 @@ struct Glm53Engine {
                     trp, TR_SLOT_BYTES, 0u, nullptr);
                 exp_b70_slot[(size_t)gid] = target_bsl;
                 b70_slot_gid[(size_t)target_bsl] = gid;
-                b70_slot_ref[(size_t)target_bsl] = 3u;
-                if (lru.contains(gid) >= 0) lru.evict_gid(gid);
+                b70_slot_ref[(size_t)target_bsl] = 1u;
+                if (from_ram) pf_evict_ram_gids.push_back(gid);
                 stats.b70_promos++;
                 pf_b70_bcs_used = true;
                 w_done++;
                 pf_b70_filled++;
+                return true;
+              };
+              while (pf_ram_fill_idx < ram_hit_e.size() && w_done < wave_cap && pf_b70_filled < layer_fill_cap) {
+                int e = ram_hit_e[pf_ram_fill_idx++];
+                int gid = base_gid + e;
+                int rsl = lru.contains(gid);
+                if (rsl >= 0) promote_empty_b70(gid, lru.arena + (size_t)rsl * TR_SLOT_BYTES, true);
+              }
+              for (int j = 0; j < nm && w_done < wave_cap && pf_b70_filled < layer_fill_cap; ++j) {
+                int e = wm[(size_t)j];
+                if (exp_pairs[e].size() < 2) continue;
+                int gid = base_gid + e;
+                const uint8_t *trp = nvme_ring + (size_t)(cur_bank * HALF + j) * TR_SLOT_BYTES;
+                promote_empty_b70(gid, trp, false);
               }
             }
 
@@ -4288,6 +4729,7 @@ struct Glm53Engine {
         if (host_has_work) {
           double tw_m = now_ms();
           exl3m_k3_pf_wait_compute(metal, &stats.ms_metal_gpu);
+          for (int egid : pf_evict_ram_gids) lru.evict_gid(egid);
           if (amx_ran_layer) {
             amx_pf.wait();
             stats.ms_amx += amx_pf.last_ms;
@@ -4584,19 +5026,38 @@ struct Glm53Engine {
                             (mtp.dsa.kv_a.bits >= 3 && mtp.dsa.kv_a.bits <= 5) && e_deq_vnni[mtp.dsa.kv_a.bits]);
     const uint64_t w_eh_va = d_qkv_raw;                    // 8192*4096*2 = 64 MiB
     const uint64_t w_kv_va = d_qkv_raw + (64ULL << 20);    // 4096*512*2  =  4 MiB (total 68 MiB <= 96 MiB!)
+    const bool mtp_dir = (use_vnni_direct && e_vnni_fold_n && e_vnni_fold_k && e_gemm_vnni_dir);
     if (eh_predeq || kv_predeq) {
       b70_batch_begin(b70);
       if (eh_predeq) {
         int K = mtp.eh_proj.K_dim, N = mtp.eh_proj.N_dim, b = mtp.eh_proj.bits;
         int tk_blks = ((K / 16) + 3) / 4;
         uint64_t adq[6] = {mtp.eh_proj.trellis, w_eh_va, (uint64_t)K, (uint64_t)N, 0ULL, (uint64_t)(N / 16)};
-        b70_batch_dispatch(b70, e_deq_vnni[b], (uint32_t)((N / 16) * tk_blks), 1, 1, 1, 1, 1, adq, 6, 1);
+        b70_batch_dispatch(b70, e_deq_vnni[b], (uint32_t)((N / 16) * tk_blks), 1, 1, 1, 1, 1, adq, 6, kv_predeq ? 0 : 1);
       }
       if (kv_predeq) {
         int K = mtp.dsa.kv_a.K_dim, N = mtp.dsa.kv_a.N_dim, b = mtp.dsa.kv_a.bits;
         int tk_blks = ((K / 16) + 3) / 4;
         uint64_t adq[6] = {mtp.dsa.kv_a.trellis, w_kv_va, (uint64_t)K, (uint64_t)N, 0ULL, (uint64_t)(N / 16)};
         b70_batch_dispatch(b70, e_deq_vnni[b], (uint32_t)((N / 16) * tk_blks), 1, 1, 1, 1, 1, adq, 6, 1);
+      }
+      if (mtp_dir) {
+        if (eh_predeq) {
+          uint64_t fn[4] = {w_eh_va, mtp.eh_proj.svh, (uint64_t)mtp.eh_proj.K_dim, (uint64_t)mtp.eh_proj.N_dim};
+          b70_batch_dispatch(b70, e_vnni_fold_n, (uint32_t)((mtp.eh_proj.N_dim / 128) * (mtp.eh_proj.K_dim / 16)), 1, 1, 1, 1, 1, fn, 4, kv_predeq ? 0 : 1);
+        }
+        if (kv_predeq) {
+          uint64_t fn[4] = {w_kv_va, mtp.dsa.kv_a.svh, (uint64_t)mtp.dsa.kv_a.K_dim, (uint64_t)mtp.dsa.kv_a.N_dim};
+          b70_batch_dispatch(b70, e_vnni_fold_n, (uint32_t)((mtp.dsa.kv_a.N_dim / 128) * (mtp.dsa.kv_a.K_dim / 16)), 1, 1, 1, 1, 1, fn, 4, 1);
+        }
+        if (eh_predeq) {
+          uint64_t fk[4] = {w_eh_va, mtp.eh_proj.suh, (uint64_t)mtp.eh_proj.K_dim, (uint64_t)mtp.eh_proj.N_dim};
+          b70_batch_dispatch(b70, e_vnni_fold_k, (uint32_t)((mtp.eh_proj.N_dim / 16) * (mtp.eh_proj.K_dim / 128)), 1, 1, 1, 1, 1, fk, 4, kv_predeq ? 0 : 1);
+        }
+        if (kv_predeq) {
+          uint64_t fk[4] = {w_kv_va, mtp.dsa.kv_a.suh, (uint64_t)mtp.dsa.kv_a.K_dim, (uint64_t)mtp.dsa.kv_a.N_dim};
+          b70_batch_dispatch(b70, e_vnni_fold_k, (uint32_t)((mtp.dsa.kv_a.N_dim / 16) * (mtp.dsa.kv_a.K_dim / 128)), 1, 1, 1, 1, 1, fk, 4, 1);
+        }
       }
       b70_batch_submit_async(b70);
     }
@@ -4638,7 +5099,11 @@ struct Glm53Engine {
         b70_batch_dispatch(b70, k_mtp_eh, (uint32_t)C, 1, 1, 16, 1, 1, aeh, 7, 1);
       }
       // eh_proj [8192 -> 4096] -> d_y_tmp -> input_ln -> d_x_norm
-      if (eh_predeq && C >= 32) {
+      if (eh_predeq && mtp_dir && C >= 2) {
+        int K = mtp.eh_proj.K_dim, N = mtp.eh_proj.N_dim;
+        uint64_t agd[6] = {d_kda_of16, w_eh_va, d_y_tmp, (uint64_t)C, (uint64_t)K, (uint64_t)N};
+        b70_batch_dispatch(b70, e_gemm_vnni_dir, (uint32_t)((N / 32) * ((C + 31) / 32)), 1, 1, 1, 1, 1, agd, 6, 1);
+      } else if (eh_predeq && C >= 32) {
         int K = mtp.eh_proj.K_dim, N = mtp.eh_proj.N_dim;
         int Mp = ((C + 31) / 32) * 32;
         uint64_t ah[6] = {d_kda_of16, mtp.eh_proj.suh, d_xh_blk, (uint64_t)C, (uint64_t)K, (uint64_t)Mp};
@@ -4656,7 +5121,11 @@ struct Glm53Engine {
         b70_batch_dispatch(b70, k_rmsnorm, (uint32_t)C, 1, 1, 16, 1, 1, an, 6, 1);
       }
       // MTP DSA KV store + KPool compress!
-      if (kv_predeq && C >= 32) {
+      if (kv_predeq && mtp_dir && C >= 2) {
+        int K = mtp.dsa.kv_a.K_dim, N = mtp.dsa.kv_a.N_dim;
+        uint64_t agd[6] = {d_x_norm, w_kv_va, d_dsa_kv_raw, (uint64_t)C, (uint64_t)K, (uint64_t)N};
+        b70_batch_dispatch(b70, e_gemm_vnni_dir, (uint32_t)((N / 32) * ((C + 31) / 32)), 1, 1, 1, 1, 1, agd, 6, 1);
+      } else if (kv_predeq && C >= 32) {
         int K = mtp.dsa.kv_a.K_dim, N = mtp.dsa.kv_a.N_dim;
         int Mp = ((C + 31) / 32) * 32;
         uint64_t ah[6] = {d_x_norm, mtp.dsa.kv_a.suh, d_xh_blk, (uint64_t)C, (uint64_t)K, (uint64_t)Mp};
@@ -5173,16 +5642,7 @@ struct Glm53Engine {
           int C = std::min(C_CHUNK, r_len - c0);
           int g0 = r_off + c0;
           b70_batch_begin(b70);
-          {
-            uint64_t a1[5] = {pf_streams_bf16, d_mhc_xf16, d_mhc_sq, (uint64_t)g0, (uint64_t)C};
-            b70_batch_dispatch(b70, k_mhc_bf2h, (uint32_t)C, 1, 1, 16, 1, 1, a1, 5, 1);
-            emit_f16_gemm(L.hc_attn.fn_f16, d_mhc_xf16, d_mhc_mixp, C, HC_DIM, 24, 0, 0, 1.0f, 8);
-            uint64_t a2[9] = {d_mhc_mixp, d_mhc_sq, L.hc_attn.base, L.hc_attn.scale,
-                              d_mhc_pre, d_mhc_post, d_mhc_comb, (uint64_t)C, 8ULL};
-            b70_batch_dispatch(b70, k_mhc_sink, (uint32_t)C, 1, 1, 16, 1, 1, a2, 9, 1);
-            uint64_t a3[6] = {pf_streams_bf16, d_mhc_pre, L.input_ln, d_x_norm, (uint64_t)g0, (uint64_t)C};
-            b70_batch_dispatch(b70, k_mhc_coll, (uint32_t)C, 1, 1, 16, 1, 1, a3, 6, 1);
-          }
+          emit_mhc_pre_bf16(L.hc_attn, L.input_ln, d_mhc_pre, d_mhc_post, d_mhc_comb, d_x_norm, g0, C);
           if (!L.is_dsa) {
             emit_kda_attn(L, d_x_norm, d_y_tmp, C, true, r_sl, 0, false);
           } else {
@@ -5195,18 +5655,11 @@ struct Glm53Engine {
             b70_batch_dispatch(b70, k_mhc_post_bf, (uint32_t)(C * 64), 1, 1, 16, 1, 1, ap, 8, 1);
           }
           {
-            uint64_t a1[5] = {pf_streams_bf16, d_mhc_xf16, d_mhc_sq, (uint64_t)g0, (uint64_t)C};
-            b70_batch_dispatch(b70, k_mhc_bf2h, (uint32_t)C, 1, 1, 16, 1, 1, a1, 5, 1);
-            emit_f16_gemm(L.hc_ffn.fn_f16, d_mhc_xf16, d_mhc_mixp, C, HC_DIM, 24, 0, 0, 1.0f, 8);
             uint64_t dst_pre  = L.is_moe ? (pf_mhc_pre  + (uint64_t)g0 * 4ULL * 4ULL)  : d_mhc_pre;
             uint64_t dst_post = L.is_moe ? (pf_mhc_post + (uint64_t)g0 * 4ULL * 4ULL)  : d_mhc_post;
             uint64_t dst_comb = L.is_moe ? (pf_mhc_comb + (uint64_t)g0 * 16ULL * 4ULL) : d_mhc_comb;
-            uint64_t a2[9] = {d_mhc_mixp, d_mhc_sq, L.hc_ffn.base, L.hc_ffn.scale,
-                              dst_pre, dst_post, dst_comb, (uint64_t)C, 8ULL};
-            b70_batch_dispatch(b70, k_mhc_sink, (uint32_t)C, 1, 1, 16, 1, 1, a2, 9, 1);
-            uint64_t dst_xn = L.is_moe ? (pf_x_norm + (uint64_t)g0 * H_DIM * 2ULL) : d_x_norm;
-            uint64_t a3[6] = {pf_streams_bf16, dst_pre, L.post_ln, dst_xn, (uint64_t)g0, (uint64_t)C};
-            b70_batch_dispatch(b70, k_mhc_coll, (uint32_t)C, 1, 1, 16, 1, 1, a3, 6, 1);
+            uint64_t dst_xn   = L.is_moe ? (pf_x_norm   + (uint64_t)g0 * H_DIM * 2ULL) : d_x_norm;
+            emit_mhc_pre_bf16(L.hc_ffn, L.post_ln, dst_pre, dst_post, dst_comb, dst_xn, g0, C);
           }
           if (!L.is_moe) {
             emit_exl3_swiglu_mlp(d_x_norm, L.mlp_gate, L.mlp_up, L.mlp_down, d_y_tmp, C);
@@ -5645,10 +6098,11 @@ struct Glm53Engine {
           draft_ran = k + 1;
           q_n[k] = build_top32_dist(dpkt, temperature, top_p, top_k, q_ids[k], q_probs[k]);
           int chosen = sample_dist(q_ids[k], q_probs[k], q_n[k], rng);
-          float tok_p = 0.0f;
+          float raw_p = 0.0f;
           for (int i = 0; i < 32; ++i) {
-            if (dpkt.ids[i] == chosen) { tok_p = expf(dpkt.vals[i] - dpkt.lse); break; }
+            if (dpkt.ids[i] == chosen) { raw_p = expf(dpkt.vals[i] - dpkt.lse); break; }
           }
+          float tok_p = stochastic ? std::min(raw_p, lookup_prob(q_ids[k], q_probs[k], q_n[k], chosen)) : raw_p;
           int accepted_tok = -1;
           if (ng_active && k < ng_len) {
             float ng_p = 0.0f;
@@ -5666,7 +6120,8 @@ struct Glm53Engine {
           if (accepted_tok < 0) {
             if (k >= mtp_k) break;
             cum_p *= tok_p;
-            if (mtp_conf > 0.0f && (tok_p < mtp_conf || cum_p < mtp_cum_conf)) {
+            float eff_conf = stochastic ? std::min(0.95f, mtp_conf + mtp_stoch_boost) : mtp_conf;
+            if (mtp_conf > 0.0f && (tok_p < eff_conf || cum_p < mtp_cum_conf)) {
               break; // Low confidence -> stop drafting here! (k=0 still cleanly synced MTP KV at pos0-1!)
             }
             accepted_tok = chosen;

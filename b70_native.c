@@ -92,7 +92,7 @@ static double now_sec(void) {
 
 #define BB_MAX_DW     (65536)
 #define IND_MAX_B     (262144)
-#define NUM_BB_SLOTS  24
+#define NUM_BB_SLOTS  48
 #define MAX_USB_OPS   32
 #define PT_HT_CAP     16384
 

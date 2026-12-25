@@ -172,6 +172,14 @@ ESIMD_KERNELS = [
     "EsimdMlaScoreQ8Dpas64x16",
     "EsimdMlaValueQ8Dpas64x16",
     "EsimdMlaValueQ8Dpas16x64",
+    "EsimdMhcBf16PreMixSq",
+    "EsimdMlaValueQ8Dpas32x32",
+    "EsimdKdaChunk16Prep",
+    "EsimdKdaChunk16Dpas",
+    "EsimdVnniFoldN",
+    "EsimdVnniFoldK",
+    "EsimdGemmVnniDirect32x32",
+    "EsimdGemmVnniDirect32x32F16",
 ]
 
 SC_EXPECTED_BYTES = [4096, 8192, 8192, 4096, 8192, 4096]  # d.suh, d.svh, g.suh, g.svh, u.suh, u.svh

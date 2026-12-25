@@ -1369,26 +1369,34 @@ kernel void mla_softmax_sparse(
   global const float *sm = scores + off;
   global half *pm = p_f16 + off;
 
-  int n4 = n_sel & ~3;
-  float mx = -1e30f;
-  for (int j = ln * 4; j < n4; j += 64) {
-    float4 v = vload4(0, sm + j) * 0.0625f;
-    mx = fmax(mx, fmax(fmax(v.x, v.y), fmax(v.z, v.w)));
-  }
-  for (int j = n4 + ln; j < n_sel; j += 16) mx = fmax(mx, sm[j] * 0.0625f);
-  float gmax = sub_group_reduce_max(mx);
-
   const float scale_l2e = 0.0625f * 1.4426950408889634f;
-  const float gmax_l2e  = gmax * 1.4426950408889634f;
-
+  int n4 = n_sel & ~3;
+  // Pass 1: 2-pass online softmax (eliminates 1 full 541 GB VRAM read pass at 93.4K!)
+  float mx = -1e30f;
   float sum = 0.0f;
   for (int j = ln * 4; j < n4; j += 64) {
-    float4 e = native_exp2(vload4(0, sm + j) * scale_l2e - gmax_l2e);
+    float4 v = vload4(0, sm + j) * scale_l2e;
+    float bmx = fmax(fmax(v.x, v.y), fmax(v.z, v.w));
+    if (bmx > mx) {
+      sum = (sum > 0.0f) ? (sum * native_exp2(mx - bmx)) : 0.0f;
+      mx = bmx;
+    }
+    float4 e = native_exp2(v - mx);
     sum += (e.x + e.y) + (e.z + e.w);
   }
-  for (int j = n4 + ln; j < n_sel; j += 16) sum += native_exp2(sm[j] * scale_l2e - gmax_l2e);
+  for (int j = n4 + ln; j < n_sel; j += 16) {
+    float v = sm[j] * scale_l2e;
+    if (v > mx) {
+      sum = (sum > 0.0f) ? (sum * native_exp2(mx - v)) : 0.0f;
+      mx = v;
+    }
+    sum += native_exp2(v - mx);
+  }
+  float gmax_l2e = sub_group_reduce_max(mx);
+  sum = (sum > 0.0f) ? (sum * native_exp2(mx - gmax_l2e)) : 0.0f;
   float inv_sum = 1.0f / sub_group_reduce_add(sum);
 
+  // Pass 2: normalize & store FP16 probabilities
   for (int j = ln * 4; j < n4; j += 64) {
     float4 p = native_exp2(vload4(0, sm + j) * scale_l2e - gmax_l2e) * inv_sum;
     vstore4((half4)((half)p.x, (half)p.y, (half)p.z, (half)p.w), 0, pm + j);
