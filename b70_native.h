@@ -19,6 +19,9 @@ typedef struct {
   uint64_t bb_va;
   uint32_t bb_len;
   uint32_t ind_len;
+  uint64_t patch_vram;
+  uint32_t last_patch[8];
+  uint8_t  patch_valid;
 } B70Recorded;
 
 typedef struct {
@@ -94,12 +97,21 @@ int      b70_d2h_fast_and_submit_bb(B70Ctx *ctx, uint64_t src_va, void *host_dst
 
 // Pre-recorded VRAM batch API (ZERO BB/IND USB upload during inference!)
 void        b70_batch_begin_record(B70Ctx *ctx);
+uint64_t    b70_batch_last_arg_vram(B70Ctx *ctx, const B70Kernel *k, int arg_index);
 B70Recorded b70_batch_end_record(B70Ctx *ctx, int ring_cq_for_d2h);
 int         b70_submit_recorded_async(B70Ctx *ctx, const B70Recorded *rec);
+// Sprint 37A: Atomically patch changed <=8 uint32s in recorded BB/IND (CS-read, zero L3 cache!) + submit in ONE USB packet!
+int         b70_submit_recorded_patched_async(B70Ctx *ctx, B70Recorded *rec, const uint32_t *vals, int n_vals);
 double      b70_submit_recorded(B70Ctx *ctx, const B70Recorded *rec, double timeout_s);
 // Arm 0xF2|0x8000 D2H bulk IN, submit recorded batch (which writes payload to SRAM_VA_0 and rings CQ),
 // receive payload via 700 MB/s bulk IN, and confirm fence (optional via B70_SKIP_D2H_FENCE)!
 double      b70_submit_recorded_and_d2h(B70Ctx *ctx, const B70Recorded *rec, void *d2h_dst, size_t d2h_bytes, double timeout_s);
+// Sprint 36C: Fused y_cold SRAM H2D + pre-armed 0xF2|0x8000 D2H + recorded batch launch in ONE USB transaction!
+double      b70_sram_write_and_submit_rec_d2h(B70Ctx *ctx, int h2d_slot, const void *h2d_buf, size_t h2d_len,
+                                              const B70Recorded *rec, void *d2h_dst, size_t d2h_bytes, double timeout_s);
+// Sprint 37B: Fused y_cold SRAM H2D + recorded async submit (for Hybrid -> Zero-USB KDA transitions, skips copy_u4!)
+int         b70_sram_write_and_submit_rec_async(B70Ctx *ctx, int h2d_slot, const void *h2d_buf, size_t h2d_len,
+                                                const B70Recorded *rec);
 
 // Hardware-concurrent Xe2 Battlemage BCS0 (0x22000) Blitter Copy Engine API (Sprint 10)
 int      b70_has_bcs(B70Ctx *ctx);
@@ -112,8 +124,13 @@ int      b70_bcs_h2d_pair_nowait(B70Ctx *ctx,
                                  uint64_t dst1, const void *src1, size_t len1,
                                  uint64_t dst2, const void *src2, size_t len2,
                                  uint32_t wait_ccs_seq, uint32_t *bcs_seq_out);
+int      b70_bcs_h2d_sg_nowait(B70Ctx *ctx,
+                               uint64_t dst1, const void *src1, size_t len1,
+                               uint64_t dst2, const void *const *srcs2, size_t seg_len2, int n_seg2,
+                               uint32_t wait_ccs_seq, uint32_t *bcs_seq_out);
 int      b70_bcs_d2h(B70Ctx *ctx, uint64_t src_va, void *host_dst, size_t len, uint32_t wait_ccs_seq);
 void     b70_batch_wait_bcs(B70Ctx *ctx, uint32_t bcs_seq);
+void     b70_set_force_bcs_stage(B70Ctx *ctx, int on);
 
 #ifdef __cplusplus
 }

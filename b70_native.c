@@ -68,7 +68,7 @@ static double now_sec(void) {
 #define BAR0          (32ULL << 30)
 #define BAR2          (64ULL << 30)
 #define VRAM_SIZE     (32ULL << 30)
-#define VRAM_USABLE   (VRAM_SIZE - (8ULL << 20))
+#define VRAM_USABLE   (VRAM_SIZE - (256ULL << 20)) // Hard ceiling 144 MiB below Xe2 Flat-CCS (0x7_F900_0000) & GSMBASE (0x7_FD00_0000)!
 #define CCS0          0x1A000ULL
 #define BCS0          0x22000ULL
 #define GSM           (8ULL << 20)
@@ -117,6 +117,7 @@ struct B70Ctx {
   int      u_fence;
 
   uint64_t vram_next;
+  uint64_t vram_usable;
   uint64_t ggtt_next;
   uint64_t va_low;
   uint64_t va_high;
@@ -165,6 +166,8 @@ struct B70Ctx {
   uint32_t ind_len;
   int      batch_walkers;
   uint64_t last_isa_va;
+  uint32_t last_walker_dw;
+  uint32_t last_ind_off;
 
   // Copy kernel + pre-recorded double-buffered 256 KiB H2D & D2H batches!
   B70Kernel   copy_k;
@@ -202,6 +205,10 @@ struct B70Ctx {
   uint32_t bcs_h2d_last_dst_hi[2];
   uint32_t bcs_h2d_last_w[2];
   uint32_t bcs_mega_dw[16384];
+  int      force_bcs_stage;   // Sprint 18P: 1 = stage all <=256 KiB batches via BCS0 (zero CCS0 h2d_bank_seq stalls!)
+  char     cur_bb_log[256];
+  char     slot_bb_log[NUM_BB_SLOTS][256];
+  uint32_t slot_bb_seq_dbg[NUM_BB_SLOTS];
 };
 
 static uint32_t xe2_pat(uint32_t np, uint32_t comp, uint32_t clos, uint32_t l3, uint32_t l4, uint32_t coh) {
@@ -443,10 +450,11 @@ int b70_sram_write(B70Ctx *c, int slot_start, const void *buf, size_t len) {
 
 // --- VRAM / GGTT / PPGTT ---
 static uint64_t vram_alloc(B70Ctx *c, uint64_t size, uint64_t align) {
+  uint64_t lim = c->vram_usable ? c->vram_usable : VRAM_USABLE;
   uint64_t a = (c->vram_next + align - 1) & ~(align - 1);
-  if (a + size > VRAM_USABLE) {
+  if (a + size > lim) {
     fprintf(stderr, "b70_native: VRAM exhausted! need %#llx > %#llx\n",
-            (unsigned long long)(a + size), (unsigned long long)VRAM_USABLE);
+            (unsigned long long)(a + size), (unsigned long long)lim);
     return 0;
   }
   c->vram_next = a + size;
@@ -842,8 +850,19 @@ B70Ctx *b70_open(const char *libusb_path, int reset_gt) {
   c->dss = __builtin_popcount(g0) + __builtin_popcount(g1) + __builtin_popcount(g2);
   c->eus_per_dss = __builtin_popcount(eu_mask);
   c->max_threads = c->dss * c->eus_per_dss * 8;
-  fprintf(stderr, "b70_native: dss=%d eus=%d max_threads=%d fast_submit=%d (g0=%#x g1=%#x g2=%#x eu=%#x)\n",
-          c->dss, c->eus_per_dss, c->max_threads, c->fast_submit, g0, g1, g2, eu_mask);
+  // Detect exact hardware GSMBASE (0x108100) and stay >= 192 MiB below it (clear of Xe2 64 MiB Flat-CCS + GSM/DSM)!
+  {
+    uint64_t gsm = ((uint64_t)mmio_rd(c, 0x108104) << 32) | (uint64_t)mmio_rd(c, 0x108100);
+    uint64_t lim = VRAM_USABLE;
+    if (gsm > (256ULL << 20) && gsm <= VRAM_SIZE) {
+      uint64_t safe = (gsm - (192ULL << 20)) & ~((2ULL << 20) - 1ULL);
+      if (safe < lim) lim = safe;
+    }
+    c->vram_usable = lim;
+    fprintf(stderr, "b70_native: dss=%d eus=%d max_threads=%d fast_submit=%d (g0=%#x g1=%#x g2=%#x eu=%#x gsm=%#llx usable=%.2f GiB)\n",
+            c->dss, c->eus_per_dss, c->max_threads, c->fast_submit, g0, g1, g2, eu_mask,
+            (unsigned long long)gsm, c->vram_usable / (1024.0 * 1024.0 * 1024.0));
+  }
 
   c->pt_root = pt_alloc_table(c, 4, 0);
 
@@ -1106,7 +1125,7 @@ void b70_info(B70Ctx *c, int *dss, int *eus_per_dss, int *max_threads, uint64_t 
   if (eus_per_dss) *eus_per_dss = c->eus_per_dss;
   if (max_threads) *max_threads = c->max_threads;
   if (vram_used) *vram_used = c->vram_next;
-  if (vram_usable) *vram_usable = VRAM_USABLE;
+  if (vram_usable) *vram_usable = c->vram_usable ? c->vram_usable : VRAM_USABLE;
 }
 
 B70Buf b70_alloc(B70Ctx *c, uint64_t size, int cached, int large) {
@@ -1128,10 +1147,11 @@ B70Buf b70_alloc(B70Ctx *c, uint64_t size, int cached, int large) {
 }
 
 int b70_register_kernel(B70Ctx *c, B70Kernel *k, const void *isa_bytes, size_t isa_len) {
-  B70Buf b = b70_alloc(c, isa_len + 64, 1, 0);
-  uint8_t *tmp = (uint8_t *)calloc(1, isa_len + 64);
+  // Always include a +4 KiB zeroed guard page after ISA so Xe2 instruction prefetch never hits an unmapped page!
+  B70Buf b = b70_alloc(c, isa_len + PAGE, 1, 0);
+  uint8_t *tmp = (uint8_t *)calloc(1, b.size);
   memcpy(tmp, isa_bytes, isa_len);
-  int rc = b70_vwrite(c, b.vram, tmp, isa_len + 64);
+  int rc = b70_vwrite(c, b.vram, tmp, b.size);
   free(tmp);
   k->isa_va = b.va;
   return rc;
@@ -1200,6 +1220,7 @@ void b70_batch_begin(B70Ctx *c) {
   c->ind_len = 0;
   c->batch_walkers = 0;
   c->last_isa_va = 0;
+  c->cur_bb_log[0] = '\0';
 }
 
 void b70_batch_begin_record(B70Ctx *c) {
@@ -1255,9 +1276,11 @@ int b70_batch_dispatch(B70Ctx *c, const B70Kernel *k,
     ind_bytes = esimd_ct_pad + items * 64u;
   }
   uint64_t ind_va = 0;
+  c->last_ind_off = 0;
   if (ind_bytes) {
     uint32_t ind_off = (c->ind_len + 63u) & ~63u;
     if (ind_off + ind_bytes > IND_MAX_B) return -1;
+    c->last_ind_off = ind_off;
     memset(c->ind_data + c->ind_len, 0, ind_off - c->ind_len + ind_bytes);
     memcpy(c->ind_data + ind_off, ct + inline_sz, k->ct_size - inline_sz);
     if (k->simd == 1) {
@@ -1275,6 +1298,12 @@ int b70_batch_dispatch(B70Ctx *c, const B70Kernel *k,
     c->ind_len = ind_off + ind_bytes;
   }
 
+  if (!c->recording) {
+    size_t cl = strlen(c->cur_bb_log);
+    if (cl < sizeof(c->cur_bb_log) - 32) {
+      snprintf(c->cur_bb_log + cl, sizeof(c->cur_bb_log) - cl, "%s%s(%u)", cl ? "," : "", k->name, gx);
+    }
+  }
   const uint32_t mocs = 2u;
   const uint32_t l1   = 2u;
   if (c->batch_walkers == 0) {
@@ -1296,9 +1325,20 @@ int b70_batch_dispatch(B70Ctx *c, const B70Kernel *k,
   uint32_t simd_enc = (k->simd == 16) ? 1u : 2u; // SIMD32 (2) for SIMD32 AND ESIMD (simd==1)!
 
   uint32_t *dw = &c->bb_dw[c->bb_len];
+  c->last_walker_dw = c->bb_len;
   memset(dw, 0, 40 * 4);
   put_bits(dw, 0, 7, 38);
-  if (k->simd == 1 && (strstr(k->name, "Dpas") != NULL || strstr(k->name, "dpas") != NULL || strstr(k->name, "gr_up") != NULL)) put_bits(dw, 14, 14, 1u); // SystolicModeEnable = 1 for Xe2 XMX DPAS!
+  static int systolic_all = -1;
+  if (systolic_all < 0) {
+    const char *se = getenv("B70_SYSTOLIC_ALL");
+    systolic_all = (se && se[0] == '0') ? 0 : 1;
+  }
+  if (k->simd == 1 && (strstr(k->name, "Dpas") != NULL || strstr(k->name, "dpas") != NULL || strstr(k->name, "gr_up") != NULL ||
+                       (systolic_all && (strstr(k->name, "Gemm") != NULL || strstr(k->name, "MhcBf16PreMixSq") != NULL ||
+                                         strstr(k->name, "MoeK3GuMB") != NULL || strstr(k->name, "MoeK3DownMB") != NULL ||
+                                         strstr(k->name, "MoeK3GuGrp") != NULL || strstr(k->name, "MoeK3DownGrp") != NULL ||
+                                         strstr(k->name, "MoeQ") != NULL))))
+    put_bits(dw, 14, 14, 1u); // SystolicModeEnable = 1 for ALL Xe2 XMX DPAS kernels!
   put_bits(dw, 18, 23, 2);
   put_bits(dw, 24, 26, 2);
   put_bits(dw, 27, 28, 2);
@@ -1334,7 +1374,24 @@ int b70_batch_dispatch(B70Ctx *c, const B70Kernel *k,
   return 0;
 }
 
+uint64_t b70_batch_last_arg_vram(B70Ctx *c, const B70Kernel *k, int arg_index) {
+  if (!c || !k || !c->recording) return 0ULL;
+  uint64_t bb_base_vram  = c->rec_bb_arena.vram + ((c->rec_bb_off + 63ULL) & ~63ULL);
+  uint64_t ind_base_vram = c->rec_ind_arena.vram + c->rec_ind_start + (uint64_t)c->last_ind_off;
+  for (int i = 0; i < k->n_payload; ++i) {
+    const B70PayloadArg *a = &k->payload[i];
+    if ((a->arg_type == 5 || a->arg_type == 6) && a->arg_index == arg_index) {
+      return (a->offset < k->inline_size)
+          ? (bb_base_vram + (uint64_t)(c->last_walker_dw + 32u) * 4ULL + (uint64_t)a->offset)
+          : (ind_base_vram + (uint64_t)(a->offset - k->inline_size));
+    }
+  }
+  return 0ULL;
+}
+
 B70Recorded b70_batch_end_record(B70Ctx *c, int ring_cq_for_d2h) {
+  B70Recorded res;
+  memset(&res, 0, sizeof(res));
   emit_pipe_control(c, 1, 0, 1);
   if (ring_cq_for_d2h) {
     emit_mi_store_imm_ppgtt(c, CQ_DOORBELL_VA, 0u);
@@ -1344,7 +1401,7 @@ B70Recorded b70_batch_end_record(B70Ctx *c, int ring_cq_for_d2h) {
   uint64_t bb_bytes = (uint64_t)c->bb_len * 4ULL;
   if (bb_off + bb_bytes > c->rec_bb_arena.size || c->rec_ind_start + c->ind_len > c->rec_ind_arena.size) {
     fprintf(stderr, "b70_native: rec arena overflow!\n");
-    return (B70Recorded){0, 0, 0};
+    return res;
   }
   if (c->ind_len) {
     b70_vwrite(c, c->rec_ind_arena.vram + c->rec_ind_start, c->ind_data, c->ind_len);
@@ -1353,7 +1410,10 @@ B70Recorded b70_batch_end_record(B70Ctx *c, int ring_cq_for_d2h) {
   b70_vwrite(c, c->rec_bb_arena.vram + bb_off, c->bb_dw, bb_bytes);
   c->rec_bb_off = bb_off + bb_bytes;
   c->recording = 0;
-  return (B70Recorded){c->rec_bb_arena.va + bb_off, c->bb_len, c->ind_len};
+  res.bb_va   = c->rec_bb_arena.va + bb_off;
+  res.bb_len  = c->bb_len;
+  res.ind_len = c->ind_len;
+  return res;
 }
 
 // Core low-level CCS0 execlist submit for a batch buffer already in VRAM at `bb_va`.
@@ -1445,12 +1505,202 @@ int b70_submit_recorded_async(B70Ctx *c, const B70Recorded *rec) {
   return submit_bb_va_internal(c, rec->bb_va, 0, 0);
 }
 
+int b70_submit_recorded_patched_async(B70Ctx *c, B70Recorded *rec, const uint32_t *vals, int n_vals) {
+  if (!rec || !rec->bb_va) return -1;
+  if (!c->ring_fifo || n_vals <= 0 || !vals || !rec->patch_vram) {
+    if (vals && n_vals > 0 && rec->patch_vram) {
+      if (b70_vwrite(c, rec->patch_vram, vals, (size_t)n_vals * 4ULL) != 0) return -1;
+    }
+    return submit_bb_va_internal(c, rec->bb_va, 0, 0);
+  }
+  if (n_vals > 8) n_vals = 8;
+  c->seq++;
+  uint32_t slot = (c->ring_tail >> 5) & 511u;
+  uint32_t next_tail = (c->ring_tail + 32u) & 0x3FFFu;
+  uint32_t bb_lo = (uint32_t)(rec->bb_va & 0xFFFFFFFFULL);
+  uint32_t bb_hi = (uint32_t)(rec->bb_va >> 32);
+  uint64_t desc = (c->ctx_ggtt + 0x4000ULL) | 1ULL | (3ULL << 3) | (1ULL << 8) | (1ULL << 39);
+  u_begin(c);
+  int rc = 0;
+  for (int i = 0; i < n_vals && !rc; ++i) {
+    if (!rec->patch_valid || rec->last_patch[i] != vals[i]) {
+      rc = u_poke(c, BAR2 + rec->patch_vram + (uint64_t)i * 4ULL, vals[i]);
+      rec->last_patch[i] = vals[i];
+    }
+  }
+  if (!rc) rec->patch_valid = 1;
+  if (!rc && bb_lo != c->slot_bb_lo[slot]) {
+    rc = u_poke(c, BAR2 + c->ctx_vram + slot * 32u + 4u, bb_lo);
+    c->slot_bb_lo[slot] = bb_lo;
+  }
+  if (!rc && bb_hi != c->slot_bb_hi[slot]) {
+    rc = u_poke(c, BAR2 + c->ctx_vram + slot * 32u + 8u, bb_hi);
+    c->slot_bb_hi[slot] = bb_hi;
+  }
+  if (!rc) rc = u_poke(c, BAR2 + c->ctx_vram + slot * 32u + 24u, c->seq);
+  if (!rc) rc = u_poke(c, BAR2 + c->ctx_vram + 0x5000 + 0x07 * 4, next_tail);
+  if (!rc) rc = u_poke(c, BAR0 + CCS0 + 0x510, (uint32_t)(desc & 0xFFFFFFFFULL));
+  if (!rc) rc = u_poke(c, BAR0 + CCS0 + 0x514, (uint32_t)(desc >> 32));
+  if (!rc) rc = u_poke(c, BAR0 + CCS0 + 0x550, 1u);
+  c->ring_tail = next_tail;
+  return u_finish(c, rc, 6000);
+}
+
 double b70_submit_recorded(B70Ctx *c, const B70Recorded *rec, double timeout_s) {
   if (submit_bb_va_internal(c, rec->bb_va, 0, 0) != 0) return -1.0;
   return b70_batch_wait(c, timeout_s);
 }
 
+static int wait_fence_seq(B70Ctx *c, uint32_t want, double timeout_s);
+static int wait_bcs_seq(B70Ctx *c, uint32_t want, double timeout_s);
+
+double b70_sram_write_and_submit_rec_d2h(B70Ctx *c, int h2d_slot, const void *h2d_buf, size_t h2d_len,
+                                         const B70Recorded *rec, void *d2h_dst, size_t d2h_bytes, double timeout_s) {
+  if (!c->ring_fifo) {
+    if (h2d_buf && h2d_len > 0) {
+      if (b70_sram_write(c, h2d_slot, h2d_buf, h2d_len) != 0) return -1.0;
+    }
+    return b70_submit_recorded_and_d2h(c, rec, d2h_dst, d2h_bytes, timeout_s);
+  }
+  if (h2d_buf && h2d_len > 0) {
+    int hbank = (h2d_slot >= 16) ? 1 : 0;
+    if (c->h2d_bank_seq[hbank] != 0) {
+      if (wait_fence_seq(c, c->h2d_bank_seq[hbank], timeout_s) < 0) return -4.0;
+      c->h2d_bank_seq[hbank] = 0;
+    }
+    if (c->has_bcs && c->bcs_h2d_bank_seq[hbank] != 0) {
+      if (wait_bcs_seq(c, c->bcs_h2d_bank_seq[hbank], timeout_s) < 0) return -5.0;
+      c->bcs_h2d_bank_seq[hbank] = 0;
+    }
+  }
+  size_t wire = (d2h_bytes + 511ULL) & ~511ULL;
+  if (wire == 0) wire = 512;
+  int nsec = (int)(wire / 512ULL);
+  int nslots = (int)((wire + SRAM_SLOT_SZ - 1ULL) / SRAM_SLOT_SZ);
+  double t0 = now_sec();
+
+  c->seq++;
+  uint32_t slot = (c->ring_tail >> 5) & 511u;
+  uint32_t next_tail = (c->ring_tail + 32u) & 0x3FFFu;
+  uint32_t bb_lo = (uint32_t)(rec->bb_va & 0xFFFFFFFFULL);
+  uint32_t bb_hi = (uint32_t)(rec->bb_va >> 32);
+  uint64_t desc = (c->ctx_ggtt + 0x4000ULL) | 1ULL | (3ULL << 3) | (1ULL << 8) | (1ULL << 39);
+
+  u_begin(c);
+  int rc = 0;
+  if (h2d_buf && h2d_len > 0) {
+    size_t hpad = (h2d_len + 511ULL) & ~511ULL;
+    if (hpad == 0) hpad = 512;
+    uint8_t *hsrc = (uint8_t *)h2d_buf;
+    if (hpad != h2d_len) {
+      memcpy(c->bulk_stage, h2d_buf, h2d_len);
+      memset(c->bulk_stage + h2d_len, 0, hpad - h2d_len);
+      hsrc = c->bulk_stage;
+    }
+    uint16_t hnsec = (uint16_t)(hpad / 512ULL);
+    uint16_t hnslots = (uint16_t)((hpad + SRAM_SLOT_SZ - 1ULL) / SRAM_SLOT_SZ);
+    uint16_t hidx = (uint16_t)((h2d_slot & 0xFF) | (hnslots << 8));
+    rc = u_ctrl(c, 0x40, 0xF2, hnsec, hidx, NULL, 0);
+    if (!rc) rc = u_drain(c, 6000);
+    if (!rc) rc = u_bulk(c, 0x02, hsrc, (int)hpad, 5000);
+    if (!rc) rc = u_drain(c, 6000);
+  }
+  if (!rc) rc = u_ctrl(c, 0x40, 0xF2, (uint16_t)(nsec | 0x8000), (uint16_t)(nslots << 8), NULL, 0);
+  if (!rc && bb_lo != c->slot_bb_lo[slot]) {
+    rc = u_poke(c, BAR2 + c->ctx_vram + slot * 32u + 4u, bb_lo);
+    c->slot_bb_lo[slot] = bb_lo;
+  }
+  if (!rc && bb_hi != c->slot_bb_hi[slot]) {
+    rc = u_poke(c, BAR2 + c->ctx_vram + slot * 32u + 8u, bb_hi);
+    c->slot_bb_hi[slot] = bb_hi;
+  }
+  if (!rc) rc = u_poke(c, BAR2 + c->ctx_vram + slot * 32u + 24u, c->seq);
+  if (!rc) rc = u_poke(c, BAR2 + c->ctx_vram + 0x5000 + 0x07 * 4, next_tail);
+  if (!rc) rc = u_poke(c, BAR0 + CCS0 + 0x510, (uint32_t)(desc & 0xFFFFFFFFULL));
+  if (!rc) rc = u_poke(c, BAR0 + CCS0 + 0x514, (uint32_t)(desc >> 32));
+  if (!rc) rc = u_poke(c, BAR0 + CCS0 + 0x550, 1u);
+  if (!rc) rc = u_drain(c, 6000);
+  if (!rc) rc = u_bulk(c, 0x81, c->bulk_stage, (int)wire, (unsigned)(timeout_s * 1000.0));
+  c->ring_tail = next_tail;
+  if (u_finish(c, rc, timeout_s * 1000.0) != 0) {
+    fprintf(stderr, "b70_native: fused d2h bulk IN failed! HEAD=%#x TAIL=%#x IPEHR=%#x\n",
+            mmio_rd(c, CCS0 + 0x34), mmio_rd(c, CCS0 + 0x30), mmio_rd(c, CCS0 + 0x68));
+    return -2.0;
+  }
+  memcpy(d2h_dst, c->bulk_stage, d2h_bytes);
+  if (!c->skip_d2h_fence) {
+    if (b70_batch_wait(c, timeout_s) < 0) return -3.0;
+  } else {
+    c->h2d_bank_seq[0] = 0; c->h2d_bank_seq[1] = 0;
+    memset(c->bb_slot_seq, 0, sizeof(c->bb_slot_seq));
+  }
+  return (now_sec() - t0) * 1000.0;
+}
+
+int b70_sram_write_and_submit_rec_async(B70Ctx *c, int h2d_slot, const void *h2d_buf, size_t h2d_len,
+                                        const B70Recorded *rec) {
+  if (!c->ring_fifo) {
+    if (h2d_buf && h2d_len > 0 && b70_sram_write(c, h2d_slot, h2d_buf, h2d_len) != 0) return -1;
+    return submit_bb_va_internal(c, rec->bb_va, 0, 0);
+  }
+  int hbank = (h2d_slot >= 16) ? 1 : 0;
+  if (h2d_buf && h2d_len > 0) {
+    if (c->h2d_bank_seq[hbank] != 0) {
+      if (wait_fence_seq(c, c->h2d_bank_seq[hbank], 15.0) < 0) return -4;
+      c->h2d_bank_seq[hbank] = 0;
+    }
+    if (c->has_bcs && c->bcs_h2d_bank_seq[hbank] != 0) {
+      if (wait_bcs_seq(c, c->bcs_h2d_bank_seq[hbank], 15.0) < 0) return -5;
+      c->bcs_h2d_bank_seq[hbank] = 0;
+    }
+  }
+  c->seq++;
+  uint32_t slot = (c->ring_tail >> 5) & 511u;
+  uint32_t next_tail = (c->ring_tail + 32u) & 0x3FFFu;
+  uint32_t bb_lo = (uint32_t)(rec->bb_va & 0xFFFFFFFFULL);
+  uint32_t bb_hi = (uint32_t)(rec->bb_va >> 32);
+  uint64_t desc = (c->ctx_ggtt + 0x4000ULL) | 1ULL | (3ULL << 3) | (1ULL << 8) | (1ULL << 39);
+  u_begin(c);
+  int rc = 0;
+  if (h2d_buf && h2d_len > 0) {
+    size_t hpad = (h2d_len + 511ULL) & ~511ULL;
+    if (hpad == 0) hpad = 512;
+    uint8_t *hsrc = (uint8_t *)h2d_buf;
+    if (hpad != h2d_len) {
+      memcpy(c->bulk_stage, h2d_buf, h2d_len);
+      memset(c->bulk_stage + h2d_len, 0, hpad - h2d_len);
+      hsrc = c->bulk_stage;
+    }
+    uint16_t hnsec = (uint16_t)(hpad / 512ULL);
+    uint16_t hnslots = (uint16_t)((hpad + SRAM_SLOT_SZ - 1ULL) / SRAM_SLOT_SZ);
+    uint16_t hidx = (uint16_t)((h2d_slot & 0xFF) | (hnslots << 8));
+    rc = u_ctrl(c, 0x40, 0xF2, hnsec, hidx, NULL, 0);
+    if (!rc) rc = u_drain(c, 6000);
+    if (!rc) rc = u_bulk(c, 0x02, hsrc, (int)hpad, 5000);
+    if (!rc) rc = u_drain(c, 6000);
+  }
+  if (!rc && bb_lo != c->slot_bb_lo[slot]) {
+    rc = u_poke(c, BAR2 + c->ctx_vram + slot * 32u + 4u, bb_lo);
+    c->slot_bb_lo[slot] = bb_lo;
+  }
+  if (!rc && bb_hi != c->slot_bb_hi[slot]) {
+    rc = u_poke(c, BAR2 + c->ctx_vram + slot * 32u + 8u, bb_hi);
+    c->slot_bb_hi[slot] = bb_hi;
+  }
+  if (!rc) rc = u_poke(c, BAR2 + c->ctx_vram + slot * 32u + 24u, c->seq);
+  if (!rc) rc = u_poke(c, BAR2 + c->ctx_vram + 0x5000 + 0x07 * 4, next_tail);
+  if (!rc) rc = u_poke(c, BAR0 + CCS0 + 0x510, (uint32_t)(desc & 0xFFFFFFFFULL));
+  if (!rc) rc = u_poke(c, BAR0 + CCS0 + 0x514, (uint32_t)(desc >> 32));
+  if (!rc) rc = u_poke(c, BAR0 + CCS0 + 0x550, 1u);
+  c->ring_tail = next_tail;
+  if (h2d_buf && h2d_len > 0) c->h2d_bank_seq[hbank] = c->seq;
+  return u_finish(c, rc, 6000);
+}
+
 double b70_submit_recorded_and_d2h(B70Ctx *c, const B70Recorded *rec, void *d2h_dst, size_t d2h_bytes, double timeout_s) {
+  if (c->ring_fifo) {
+    return b70_sram_write_and_submit_rec_d2h(c, 0, NULL, 0, rec, d2h_dst, d2h_bytes, timeout_s);
+  }
   size_t wire = (d2h_bytes + 511ULL) & ~511ULL;
   if (wire == 0) wire = 512;
   int nsec = (int)(wire / 512ULL);
@@ -1481,6 +1731,11 @@ double b70_submit_recorded_and_d2h(B70Ctx *c, const B70Recorded *rec, void *d2h_
 static int h2d_fast_impl(B70Ctx *c, uint64_t dst_va, const void *host_src, size_t len, int wait_end);
 static int wait_fence_seq(B70Ctx *c, uint32_t want, double timeout_s);
 static int wait_bcs_seq(B70Ctx *c, uint32_t want, double timeout_s);
+static int queue_bcs_h2d_chunk_pokes(B70Ctx *c, int bank, uint64_t dst_va, uint32_t width_m1);
+
+void b70_set_force_bcs_stage(B70Ctx *c, int on) {
+  if (c) c->force_bcs_stage = on ? 1 : 0;
+}
 
 int b70_batch_submit_async(B70Ctx *c) {
   emit_pipe_control(c, 1, 0, 1);
@@ -1507,17 +1762,49 @@ int b70_batch_submit_async(B70Ctx *c) {
   // Use BCS0 upload for large prefill batches (>16 KiB) or whenever BCS0 wave H2D is active (zero CCS0 h2d_bank_seq stall!).
   // Small decode batches (<=16 KiB with BCS0 idle) keep zero-wait CCS0 SRAM H2D (~0.08 ms, no wait_bcs_seq poll!).
   if (c->has_bcs && c->ring_fifo && tot_bytes > 512u && tot_bytes <= SRAM_HALF &&
-      c->h2d_bank_seq[0] == 0 && c->h2d_bank_seq[1] == 0 &&
-      (tot_bytes > 16384u || c->bcs_h2d_bank_seq[0] != 0 || c->bcs_h2d_bank_seq[1] != 0)) {
+      !getenv("B70_NO_BCS_STAGE") &&
+      (c->force_bcs_stage ||
+       (c->h2d_bank_seq[0] == 0 && c->h2d_bank_seq[1] == 0 &&
+        (tot_bytes > 16384u || c->bcs_h2d_bank_seq[0] != 0 || c->bcs_h2d_bank_seq[1] != 0)))) {
     uint32_t pad256 = (tot_bytes + 255u) & ~255u;
+    size_t wire = (pad256 + 511ULL) & ~511ULL;
+    if (wire == 0) wire = 512;
     if (bb_off > c->ind_len) memset(c->ind_data + c->ind_len, 0, bb_off - c->ind_len);
     memcpy(c->ind_data + bb_off, c->bb_dw, bb_bytes);
-    if (pad256 > tot_bytes) memset(c->ind_data + tot_bytes, 0, pad256 - tot_bytes);
-    uint32_t bseq = 0;
-    if (b70_bcs_h2d_nowait(c, ind.va, c->ind_data, pad256, 0u, 0, &bseq) != 0) return -1;
-    if (wait_bcs_seq(c, bseq, 15.0) < 0) return -1;
+    if (wire > tot_bytes) memset(c->ind_data + tot_bytes, 0, wire - tot_bytes);
+    // Sprint 18Q: Fast 3-RTT piggybacked single-chunk BCS0 stage (eliminates wait_bcs_seq USB RTT!)
+    for (int b = 0; b < 2; ++b) {
+      if (c->h2d_bank_seq[b] != 0) {
+        if (wait_fence_seq(c, c->h2d_bank_seq[b], 15.0) < 0) return -1;
+        c->h2d_bank_seq[b] = 0;
+      }
+    }
+    int bank = c->bcs_h2d_bank;
+    if (c->bcs_h2d_bank_seq[bank] != 0) {
+      if (wait_bcs_seq(c, c->bcs_h2d_bank_seq[bank], 15.0) < 0) return -1;
+      c->bcs_h2d_bank_seq[bank] = 0;
+    }
+    uint16_t nsec = (uint16_t)(wire / 512ULL);
+    uint16_t nslots = (uint16_t)((wire + SRAM_SLOT_SZ - 1ULL) / SRAM_SLOT_SZ);
+    uint16_t idx = (uint16_t)(((bank * 16) & 0xFF) | (nslots << 8));
+    u_begin(c);
+    int brc = u_ctrl(c, 0x40, 0xF2, nsec, idx, NULL, 0);
+    if (!brc) brc = u_drain(c, 6000);
+    if (!brc) brc = u_bulk(c, 0x02, c->ind_data, (int)wire, 5000);
+    if (u_finish(c, brc, 6000) != 0) return -1;
+    u_begin(c);
+    brc = queue_bcs_h2d_chunk_pokes(c, bank, ind.va, (uint32_t)(pad256 / 256u) - 1u);
+    uint32_t bseq = c->bcs_seq;
+    int q_op = c->u_nops;
+    if (!brc) brc = u_read32_q(c, BAR2 + c->bcs_fence_vram);
+    if (u_finish(c, brc, 6000) != 0) return -1;
+    uint32_t fval = 0;
+    if (u_read32_res(c, q_op, &fval) != 0 || ((fval - bseq) & 0xFFFFFFFFu) >= 0x80000000u) {
+      if (wait_bcs_seq(c, bseq, 15.0) < 0) return -1;
+    }
     c->bcs_h2d_bank_seq[0] = 0;
     c->bcs_h2d_bank_seq[1] = 0;
+    c->bcs_h2d_bank = bank ^ 1;
   } else if (c->has_copy_k && c->ring_fifo && tot_bytes > 512u && tot_bytes <= SRAM_HALF) {
     if (bb_off > c->ind_len) memset(c->ind_data + c->ind_len, 0, bb_off - c->ind_len);
     memcpy(c->ind_data + bb_off, c->bb_dw, bb_bytes);
@@ -1528,6 +1815,8 @@ int b70_batch_submit_async(B70Ctx *c) {
   }
   int rc = submit_bb_va_internal(c, bb_va, 0, 0);
   c->bb_slot_seq[sl] = c->seq;
+  c->slot_bb_seq_dbg[sl] = c->seq;
+  memcpy(c->slot_bb_log[sl], c->cur_bb_log, sizeof(c->cur_bb_log));
   c->bb_slot = (sl + 1) % NUM_BB_SLOTS;
   return rc;
 }
@@ -1716,8 +2005,46 @@ static int wait_fence_seq(B70Ctx *c, uint32_t want, double timeout_s) {
     uint32_t cur = vram_rd32(c, c->fence_vram);
     if (((cur - want) & 0xFFFFFFFFu) < 0x80000000u) return 0;
     if (now_sec() - t0 > timeout_s) {
-      fprintf(stderr, "b70_native: fence_seq timeout want=%u cur=%u HEAD=%#x TAIL=%#x IPEHR=%#x\n",
-              want, cur, mmio_rd(c, CCS0 + 0x34), mmio_rd(c, CCS0 + 0x30), mmio_rd(c, CCS0 + 0x68));
+      uint32_t act_lo = mmio_rd(c, CCS0 + 0x74), act_hi = mmio_rd(c, CCS0 + 0x5C);
+      uint64_t act_va = ((uint64_t)act_hi << 32) | act_lo;
+      uint32_t ring_sl = (cur) & 511u;
+      fprintf(stderr, "b70_native: fence_seq timeout want=%u cur=%u HEAD=%#x TAIL=%#x IPEHR=%#x ACTHD=%#llx ring_bb[%u]=%#x:%#x\n",
+              want, cur, mmio_rd(c, CCS0 + 0x34), mmio_rd(c, CCS0 + 0x30), mmio_rd(c, CCS0 + 0x68),
+              (unsigned long long)act_va, ring_sl, c->slot_bb_hi[ring_sl], c->slot_bb_lo[ring_sl]);
+      for (int s = 0; s < NUM_BB_SLOTS; ++s) {
+        if (c->slot_bb_seq_dbg[s] >= cur && c->slot_bb_seq_dbg[s] <= want + 1) {
+          fprintf(stderr, "  slot[%d] seq=%u va=%#llx log=%s\n", s, c->slot_bb_seq_dbg[s],
+                  (unsigned long long)c->ind_buf[s].va, c->slot_bb_log[s]);
+          if (act_va >= c->ind_buf[s].va && act_va < c->ind_buf[s].va + c->ind_buf[s].size) {
+            uint64_t off = act_va - c->ind_buf[s].va;
+            uint64_t wbase = (off >= 184ULL) ? (off - 184ULL) : 0ULL;
+            uint32_t wdump[48] = {0};
+            b70_vread(c, c->ind_buf[s].vram + wbase, wdump, sizeof(wdump));
+            fprintf(stderr, "  walker@+%#llx (act_off=%#llx): cmd=%08x gx=%u ind_len=%u ind_va=%#x ksp=%08x\n",
+                    (unsigned long long)wbase, (unsigned long long)off,
+                    wdump[0], wdump[7], wdump[2] & 0x1FFFFu, wdump[3], wdump[19]);
+            uint64_t ind_va_w = (uint64_t)wdump[3];
+            if (ind_va_w >= c->ind_buf[s].va && ind_va_w < c->ind_buf[s].va + c->ind_buf[s].size) {
+              uint64_t args_d[12] = {0};
+              b70_vread(c, c->ind_buf[s].vram + (ind_va_w - c->ind_buf[s].va), args_d, sizeof(args_d));
+              fprintf(stderr, "  ind_args@%#llx:", (unsigned long long)ind_va_w);
+              for (int k = 0; k < 10; ++k) fprintf(stderr, " %#llx", (unsigned long long)args_d[k]);
+              fprintf(stderr, "\n");
+              uint64_t sl_va = args_d[5], cn_va = args_d[6];
+              fprintf(stderr, "  EIR=%#x FAULT_REG=%#x FAULT_TLB0=%#x FAULT_TLB1=%#x\n",
+                      mmio_rd(c, CCS0 + 0xB0), mmio_rd(c, 0xCEC4), mmio_rd(c, 0x4B10), mmio_rd(c, 0x4B14));
+              if (sl_va >= c->ind_buf[s].va && sl_va + 64 <= c->ind_buf[s].va + c->ind_buf[s].size) {
+                int32_t sls[16] = {0}, cns[16] = {0};
+                b70_vread(c, c->ind_buf[s].vram + (sl_va - c->ind_buf[s].va), sls, 64);
+                b70_vread(c, c->ind_buf[s].vram + (cn_va - c->ind_buf[s].va), cns, 64);
+                fprintf(stderr, "  grp_slot(cnt):");
+                for (int k = 0; k < 16; ++k) fprintf(stderr, " %d(%d)", sls[k], cns[k]);
+                fprintf(stderr, "\n");
+              }
+            }
+          }
+        }
+      }
       return -1;
     }
   }
@@ -2380,8 +2707,29 @@ static int wait_bcs_seq(B70Ctx *c, uint32_t want, double timeout_s) {
     uint32_t cur = vram_rd32(c, c->bcs_fence_vram);
     if (((cur - want) & 0xFFFFFFFFu) < 0x80000000u) return 0;
     if (now_sec() - t0 > timeout_s) {
-      fprintf(stderr, "b70_native: bcs_fence timeout want=%u cur=%u HEAD=%#x TAIL=%#x IPEHR=%#x\n",
-              want, cur, mmio_rd(c, BCS0 + 0x34), mmio_rd(c, BCS0 + 0x30), mmio_rd(c, BCS0 + 0x68));
+      uint32_t act_lo = mmio_rd(c, BCS0 + 0x74), act_hi = mmio_rd(c, BCS0 + 0x5C);
+      uint32_t sem_in = vram_rd32(c, c->h2d_sem_vram + 16u);
+      uint32_t sem_dn = vram_rd32(c, c->h2d_sem_vram + 24u);
+      uint32_t ccs_f  = vram_rd32(c, c->fence_vram);
+      uint64_t act_va = ((uint64_t)act_hi << 32) | act_lo;
+      fprintf(stderr,
+              "b70_native: bcs_fence timeout want=%u cur=%u HEAD=%#x TAIL=%#x IPEHR=%#x ACTHD=%#llx "
+              "sem_in=%u sem_dn=%u bcs_sem=%u ccs_f=%u ccs_seq=%u mega_va=[%#llx,%#llx] mega_seq=[%u,%u] bank_seq=[%u,%u]\n",
+              want, cur, mmio_rd(c, BCS0 + 0x34), mmio_rd(c, BCS0 + 0x30), mmio_rd(c, BCS0 + 0x68),
+              (unsigned long long)act_va, sem_in, sem_dn, c->bcs_sem_seq, ccs_f, c->seq,
+              (unsigned long long)c->bcs_mega_bb[0].va, (unsigned long long)c->bcs_mega_bb[1].va,
+              c->bcs_mega_seq[0], c->bcs_mega_seq[1], c->bcs_h2d_bank_seq[0], c->bcs_h2d_bank_seq[1]);
+      for (int m = 0; m < 2; ++m) {
+        if (act_va >= c->bcs_mega_bb[m].va && act_va < c->bcs_mega_bb[m].va + 65536ULL) {
+          uint64_t off = act_va - c->bcs_mega_bb[m].va;
+          uint64_t base = (off >= 32ULL) ? (off - 32ULL) : 0ULL;
+          uint32_t dump[16] = {0};
+          b70_vread(c, c->bcs_mega_bb[m].vram + base, dump, sizeof(dump));
+          fprintf(stderr, "  bcs_mega_bb[%d]+%#llx (act_off=%#llx):", m, (unsigned long long)base, (unsigned long long)off);
+          for (int k = 0; k < 16; ++k) fprintf(stderr, " %08x", dump[k]);
+          fprintf(stderr, "\n");
+        }
+      }
       return -1;
     }
   }
@@ -2450,6 +2798,55 @@ static int queue_bcs_h2d_chunk_pokes(B70Ctx *c, int bank, uint64_t dva, uint32_t
   return rc;
 }
 
+// Sprint 18R: Fast SRAM bank-1 + BCS0 upload & submit of bcs_mega_dw -> bcs_mega_bb[msl].va.
+// Replaces slow 8051 BAR2 b70_vwrite (~2–19 ms!) with ~0.20 ms 0xF2 SRAM OUT + chained BCS0 copy + mega_bb submit!
+// Caller guarantees SRAM_VA_1 (h2d_bank_seq[1]==0, bcs_h2d_bank_seq[1]==0) and bcs_mega_bb[msl] are idle.
+// Sets *copy_seq_out = 0 if piggybacked u_read32_q already confirms copy done, else copy_seq to wait before chunk i==1.
+static int bcs_sram_mega_enabled(void) {
+  static int v = -1;
+  if (v < 0) { const char *e = getenv("B70_BCS_SRAM_MEGA"); v = (e && e[0] == '0') ? 0 : 1; }
+  return v;
+}
+
+static int upload_and_submit_mega_bb_h2d(B70Ctx *c, int msl, const uint32_t *dw, uint32_t n_dw, uint32_t *copy_seq_out) {
+  size_t bytes = (size_t)n_dw * 4ULL;
+  size_t pad256 = (bytes + 255ULL) & ~255ULL;
+  if (!bcs_sram_mega_enabled() || pad256 == 0 || bytes <= 4096ULL || pad256 > 65536ULL || pad256 > SRAM_HALF) {
+    if (b70_vwrite(c, c->bcs_mega_bb[msl].vram, dw, bytes) != 0) return -7;
+    u_begin(c);
+    int rc = queue_bcs_submit_bb_pokes(c, c->bcs_mega_bb[msl].va);
+    if (u_finish(c, rc, 6000) != 0) return -8;
+    if (copy_seq_out) *copy_seq_out = 0u;
+    return 0;
+  }
+  size_t wire = (pad256 + 511ULL) & ~511ULL;
+  if (wire == 0) wire = 512;
+  memcpy(c->bulk_stage, dw, bytes);
+  if (wire > bytes) memset(c->bulk_stage + bytes, 0, wire - bytes);
+  const int bank = 1; // Disjoint from chunk i=0 (bank 0, SRAM_VA_0)!
+  uint16_t nsec = (uint16_t)(wire / 512ULL);
+  uint16_t nslots = (uint16_t)((wire + SRAM_SLOT_SZ - 1ULL) / SRAM_SLOT_SZ);
+  uint16_t idx = (uint16_t)(((bank * 16) & 0xFF) | (nslots << 8));
+  u_begin(c);
+  int rc = u_ctrl(c, 0x40, 0xF2, nsec, idx, NULL, 0);
+  if (!rc) rc = u_drain(c, 6000);
+  if (!rc) rc = u_bulk(c, 0x02, c->bulk_stage, (int)wire, 5000);
+  if (u_finish(c, rc, 6000) != 0) return -7;
+
+  // Copy mega_bb via BCS0 and WAIT for copy completion BEFORE submitting mega_bb (prevents Xe2 BCS0 CS prefetch hazard!)
+  u_begin(c);
+  rc = queue_bcs_h2d_chunk_pokes(c, bank, c->bcs_mega_bb[msl].va, (uint32_t)(pad256 / 256u) - 1u);
+  uint32_t copy_seq = c->bcs_seq;
+  if (u_finish(c, rc, 6000) != 0) return -8;
+  if (wait_bcs_seq(c, copy_seq, 5.0) < 0) return -8;
+
+  u_begin(c);
+  rc = queue_bcs_submit_bb_pokes(c, c->bcs_mega_bb[msl].va);
+  if (u_finish(c, rc, 6000) != 0) return -8;
+  if (copy_seq_out) *copy_seq_out = 0u;
+  return 0;
+}
+
 int b70_bcs_h2d_nowait(B70Ctx *c, uint64_t dst_va, const void *host_src, size_t len,
                        uint32_t wait_ccs_seq, int use_mega, uint32_t *bcs_seq_out) {
   if (!c || !c->has_bcs || len == 0) return len == 0 ? 0 : -1;
@@ -2469,8 +2866,8 @@ int b70_bcs_h2d_nowait(B70Ctx *c, uint64_t dst_va, const void *host_src, size_t 
   size_t pos = 0;
 
   // Mega-batch mode: ONE BCS0 batch with MI_SEMAPHORE_WAIT + MEM_COPY + MI_FLUSH_DW per 256 KiB chunk!
-  // Host sends ONLY [0xF2 + 1 semaphore poke] -> u_drain -> 256 KiB bulk OUT per chunk (~580+ MB/s)!
-  if (use_mega && len >= (1ULL << 20)) {
+  // Host sends ONLY [0xF2 + 1 semaphore poke] -> 256 KiB bulk OUT per chunk (~700+ MB/s)!
+  if (use_mega && len > SRAM_HALF) {
     for (int b = 0; b < 2; ++b) {
       if (c->bcs_h2d_bank_seq[b] != 0) {
         if (wait_bcs_seq(c, c->bcs_h2d_bank_seq[b], 15.0) < 0) return -3;
@@ -2521,7 +2918,7 @@ int b70_bcs_h2d_nowait(B70Ctx *c, uint64_t dst_va, const void *host_src, size_t 
         dw[n++] = (uint32_t)(sram_va >> 32);
         dw[n++] = (uint32_t)(dva & 0xFFFFFFFFULL);
         dw[n++] = (uint32_t)(dva >> 32);
-        dw[n++] = (3u << 28) | (3u << 3);
+        dw[n++] = (2u << 28) | (3u << 3); // Sprint 37E: dst=2 (L3 WB coherent with CCS0!), src=3 (UC SRAM!)
         // Signal chunk 0 completion on h2d_sem_va+24 (PPGTT UC, 8-byte aligned!)
         if (i == 0) {
           dw[n++] = (0x26u << 23) | (1u << 14) | 2u;
@@ -2533,16 +2930,19 @@ int b70_bcs_h2d_nowait(B70Ctx *c, uint64_t dst_va, const void *host_src, size_t 
       dw[n++] = (10u << 23); // MI_BATCH_BUFFER_END
       if (n & 1u) dw[n++] = 0u;
 
-      if (b70_vwrite(c, c->bcs_mega_bb[msl].vram, dw, (size_t)n * 4ULL) != 0) return -7;
-      u_begin(c);
-      int rc = queue_bcs_submit_bb_pokes(c, c->bcs_mega_bb[msl].va);
-      if (u_finish(c, rc, 6000) != 0) return -8;
+      uint32_t mega_copy_seq = 0u;
+      int rc = upload_and_submit_mega_bb_h2d(c, msl, dw, n, &mega_copy_seq);
+      if (rc != 0) return rc;
       c->bcs_mega_seq[msl] = c->bcs_seq;
       c->bcs_mega_slot = msl ^ 1;
       c->bcs_sem_seq = base_sem + (uint32_t)n_ch;
 
-      // Stream all n_ch chunks: 0xF2 + 1 semaphore poke -> u_drain -> 256 KiB bulk OUT!
+      // Always drain EP0 0xF2 BEFORE EP02 Bulk OUT! (Without u_drain, EP02 can beat EP0 on USB4/xHCI and drop leading bytes!)
       for (size_t i = 0; i < n_ch; ++i) {
+        if (i == 1 && mega_copy_seq != 0u) {
+          if (wait_bcs_seq(c, mega_copy_seq, 15.0) < 0) return -3;
+          mega_copy_seq = 0u;
+        }
         int bank = (int)(i & 1);
         size_t off = pos + i * SRAM_HALF;
         size_t sz  = (len - off < SRAM_HALF) ? (len - off) : SRAM_HALF;
@@ -2656,15 +3056,15 @@ int b70_bcs_h2d_nowait(B70Ctx *c, uint64_t dst_va, const void *host_src, size_t 
   return 0;
 }
 
-// Single-mega-batch paired H2D on BCS0 (e.g. sc_pack + tr_pool for a wave of <= 7 experts -> <= 253 chunks!)
+// Single-mega-batch scatter-gather H2D on BCS0 (e.g. sc_pack + N disjoint expert slots in lru.arena -> ZERO memcpy!)
 // Overlaps 100% with CCS0 compute; GPU-side wait_ccs_seq protects ping-pong destination bank!
-int b70_bcs_h2d_pair_nowait(B70Ctx *c,
-                            uint64_t dst1, const void *src1, size_t len1,
-                            uint64_t dst2, const void *src2, size_t len2,
-                            uint32_t wait_ccs_seq, uint32_t *bcs_seq_out) {
+int b70_bcs_h2d_sg_nowait(B70Ctx *c,
+                          uint64_t dst1, const void *src1, size_t len1,
+                          uint64_t dst2, const void *const *srcs2, size_t seg_len2, int n_seg2,
+                          uint32_t wait_ccs_seq, uint32_t *bcs_seq_out) {
   if (!c || !c->has_bcs) return -1;
   if ((len1 && ((dst1 & 255ULL) || (len1 & 255ULL))) ||
-      (len2 && ((dst2 & 255ULL) || (len2 & 255ULL)))) return -10;
+      (n_seg2 > 0 && seg_len2 && ((dst2 & 255ULL) || (seg_len2 & 255ULL)))) return -10;
   for (int b = 0; b < 2; ++b) {
     if (c->h2d_bank_seq[b] != 0) {
       if (wait_fence_seq(c, c->h2d_bank_seq[b], 15.0) < 0) return -3;
@@ -2681,6 +3081,7 @@ int b70_bcs_h2d_pair_nowait(B70Ctx *c,
   if (len1) {
     const uint8_t *p1 = (const uint8_t *)src1;
     for (size_t off = 0; off < len1; off += SRAM_HALF) {
+      if (n_tot >= 512) return -11;
       size_t sz = (len1 - off < SRAM_HALF) ? (len1 - off) : SRAM_HALF;
       chs[n_tot].dva = dst1 + off;
       chs[n_tot].src = p1 + off;
@@ -2688,14 +3089,19 @@ int b70_bcs_h2d_pair_nowait(B70Ctx *c,
       n_tot++;
     }
   }
-  if (len2) {
-    const uint8_t *p2 = (const uint8_t *)src2;
-    for (size_t off = 0; off < len2; off += SRAM_HALF) {
-      size_t sz = (len2 - off < SRAM_HALF) ? (len2 - off) : SRAM_HALF;
-      chs[n_tot].dva = dst2 + off;
-      chs[n_tot].src = p2 + off;
-      chs[n_tot].sz  = sz;
-      n_tot++;
+  if (n_seg2 > 0 && seg_len2 > 0) {
+    uint64_t cur_d2 = dst2;
+    for (int s = 0; s < n_seg2; ++s) {
+      const uint8_t *p2 = (const uint8_t *)srcs2[s];
+      for (size_t off = 0; off < seg_len2; off += SRAM_HALF) {
+        if (n_tot >= 512) return -11;
+        size_t sz = (seg_len2 - off < SRAM_HALF) ? (seg_len2 - off) : SRAM_HALF;
+        chs[n_tot].dva = cur_d2 + off;
+        chs[n_tot].src = p2 + off;
+        chs[n_tot].sz  = sz;
+        n_tot++;
+      }
+      cur_d2 += seg_len2;
     }
   }
   if (n_tot == 0) { if (bcs_seq_out) *bcs_seq_out = c->bcs_seq; return 0; }
@@ -2736,7 +3142,7 @@ int b70_bcs_h2d_pair_nowait(B70Ctx *c,
       dw[n++] = (uint32_t)(sram_va >> 32);
       dw[n++] = (uint32_t)(ch->dva & 0xFFFFFFFFULL);
       dw[n++] = (uint32_t)(ch->dva >> 32);
-      dw[n++] = (3u << 28) | (3u << 3);
+      dw[n++] = (2u << 28) | (3u << 3); // Sprint 37E: dst=2 (L3 WB coherent with CCS0!), src=3 (UC SRAM!)
       if (i == 0) {
         dw[n++] = (0x26u << 23) | (1u << 14) | 2u;
         dw[n++] = (uint32_t)(sem_done_va & 0xFFFFFFFFULL);
@@ -2747,15 +3153,18 @@ int b70_bcs_h2d_pair_nowait(B70Ctx *c,
     dw[n++] = (10u << 23);
     if (n & 1u) dw[n++] = 0u;
 
-    if (b70_vwrite(c, c->bcs_mega_bb[msl].vram, dw, (size_t)n * 4ULL) != 0) return -7;
-    u_begin(c);
-    int rc = queue_bcs_submit_bb_pokes(c, c->bcs_mega_bb[msl].va);
-    if (u_finish(c, rc, 6000) != 0) return -8;
+    uint32_t mega_copy_seq = 0u;
+    int rc = upload_and_submit_mega_bb_h2d(c, msl, dw, n, &mega_copy_seq);
+    if (rc != 0) return rc;
     c->bcs_mega_seq[msl] = c->bcs_seq;
     c->bcs_mega_slot = msl ^ 1;
     c->bcs_sem_seq = base_sem + (uint32_t)n_ch;
 
     for (size_t i = 0; i < n_ch; ++i) {
+      if (i == 1 && mega_copy_seq != 0u) {
+        if (wait_bcs_seq(c, mega_copy_seq, 15.0) < 0) return -3;
+        mega_copy_seq = 0u;
+      }
       int bank = (int)(i & 1);
       const BcsCh *ch = &chs[c0 + i];
       size_t wire = (ch->sz + 511ULL) & ~511ULL;
@@ -2804,6 +3213,14 @@ int b70_bcs_h2d_pair_nowait(B70Ctx *c,
   return 0;
 }
 
+int b70_bcs_h2d_pair_nowait(B70Ctx *c,
+                            uint64_t dst1, const void *src1, size_t len1,
+                            uint64_t dst2, const void *src2, size_t len2,
+                            uint32_t wait_ccs_seq, uint32_t *bcs_seq_out) {
+  const void *s2 = src2;
+  return b70_bcs_h2d_sg_nowait(c, dst1, src1, len1, dst2, &s2, len2, len2 ? 1 : 0, wait_ccs_seq, bcs_seq_out);
+}
+
 // Hardware-concurrent BCS0 D2H (VRAM -> 512 KiB SRAM_VA_0 -> CQ_DOORBELL -> USB Bulk IN 0x81)!
 // Runs 100% in parallel with CCS0 compute (ZERO CCS0 PIPE_CONTROL stalls, ZERO chunk splitting!).
 // Requires 256B alignment on src_va and len (automatically true for xport4 = 2304B/row = 9*256B!).
@@ -2815,18 +3232,131 @@ int b70_bcs_d2h(B70Ctx *c, uint64_t src_va, void *host_dst, size_t len, uint32_t
   if ((src_va & 255ULL) != 0 || (len & 255ULL) != 0) {
     return b70_d2h_fast(c, src_va, host_dst, len);
   }
-  // Ensure SRAM_VA_0..1 is idle from any earlier H2D before BCS0 writes into it!
+  // Ensure SRAM_VA_0..1 is idle from any earlier CCS0 H2D before BCS0 writes into it!
   for (int b = 0; b < 2; ++b) {
     if (c->h2d_bank_seq[b] != 0) {
       if (wait_fence_seq(c, c->h2d_bank_seq[b], 15.0) < 0) return -3;
       c->h2d_bank_seq[b] = 0;
     }
+  }
+  const int no_drain = ({
+    static int _nd = -1;
+    if (_nd < 0) { const char *_e = getenv("B70_BCS_NO_DRAIN"); _nd = (_e && _e[0] == '0') ? 0 : 1; }
+    _nd;
+  });
+  uint8_t *dst = (uint8_t *)host_dst;
+
+  // Sprint 18B + 18P: Mega-BB 512 KiB NO_DRAIN BCS0 D2H (470 MB/s, FIFO-ordered behind earlier BCS0 H2D -> zero wait_bcs_seq RTT!)
+  if (no_drain && len > SRAM_FULL) {
+    const size_t MAX_CH = 128; // up to 64 MiB per mega-batch
+    size_t pos = 0;
+    while (pos < len) {
+      size_t rem_ch = (len - pos + SRAM_FULL - 1ULL) / SRAM_FULL;
+      size_t n_ch = (rem_ch < MAX_CH) ? rem_ch : MAX_CH;
+      int msl = c->bcs_mega_slot;
+      if (c->bcs_mega_seq[msl] != 0) {
+        if (wait_bcs_seq(c, c->bcs_mega_seq[msl], 15.0) < 0) return -3;
+        c->bcs_mega_seq[msl] = 0;
+      }
+      uint32_t base_sem = c->bcs_sem_seq;
+      uint32_t *dw = c->bcs_mega_dw;
+      uint32_t n = 0;
+      if (pos == 0 && wait_ccs_seq != 0u) {
+        dw[n++] = (0x1Cu << 23) | (1u << 15) | (1u << 12) | 3u;
+        dw[n++] = wait_ccs_seq;
+        dw[n++] = (uint32_t)(c->fence_va & 0xFFFFFFFFULL);
+        dw[n++] = (uint32_t)(c->fence_va >> 32);
+        dw[n++] = 0u;
+      }
+      uint64_t sem_in_va = c->h2d_sem_va + 16ULL;
+      uint64_t flush_va  = c->h2d_sem_va + 32ULL;
+      for (size_t i = 0; i < n_ch; ++i) {
+        size_t off = pos + i * SRAM_FULL;
+        size_t sz  = (len - off < SRAM_FULL) ? (len - off) : SRAM_FULL;
+        if (i >= 1) {
+          dw[n++] = (0x1Cu << 23) | (1u << 15) | (1u << 12) | 3u;
+          dw[n++] = base_sem + (uint32_t)i;
+          dw[n++] = (uint32_t)(sem_in_va & 0xFFFFFFFFULL);
+          dw[n++] = (uint32_t)(sem_in_va >> 32);
+          dw[n++] = 0u;
+        }
+        dw[n++] = (2u << 29) | (0x5au << 22) | (1u << 19) | 8u;
+        dw[n++] = (uint32_t)(sz / 256u) - 1u;
+        dw[n++] = 0u; dw[n++] = 0u; dw[n++] = 0u;
+        dw[n++] = (uint32_t)((src_va + off) & 0xFFFFFFFFULL);
+        dw[n++] = (uint32_t)((src_va + off) >> 32);
+        dw[n++] = (uint32_t)(SRAM_VA_0 & 0xFFFFFFFFULL);
+        dw[n++] = (uint32_t)(SRAM_VA_0 >> 32);
+        dw[n++] = (3u << 28) | (2u << 3);
+        dw[n++] = (0x26u << 23) | (1u << 14) | 2u;
+        dw[n++] = (uint32_t)(flush_va & 0xFFFFFFFFULL);
+        dw[n++] = (uint32_t)(flush_va >> 32);
+        dw[n++] = 0u;
+        dw[n++] = (0x20u << 23) | 2u;
+        dw[n++] = (uint32_t)(CQ_DOORBELL_VA & 0xFFFFFFFFULL);
+        dw[n++] = (uint32_t)(CQ_DOORBELL_VA >> 32);
+        dw[n++] = 0u;
+      }
+      dw[n++] = (10u << 23);
+      if (n & 1u) dw[n++] = 0u;
+      if (b70_vwrite(c, c->bcs_mega_bb[msl].vram, dw, (size_t)n * 4ULL) != 0) return -7;
+      c->bcs_sem_seq = base_sem + (uint32_t)(n_ch - 1);
+
+      size_t sz0 = (len - pos < SRAM_FULL) ? (len - pos) : SRAM_FULL;
+      size_t wire0 = (sz0 + 511ULL) & ~511ULL;
+      if (wire0 == 0) wire0 = 512;
+      uint16_t nsec0 = (uint16_t)(wire0 / 512ULL);
+      uint16_t nslots0 = (uint16_t)((wire0 + SRAM_SLOT_SZ - 1ULL) / SRAM_SLOT_SZ);
+      uint8_t *rdst0 = (wire0 == sz0) ? (dst + pos) : c->bulk_stage;
+      u_begin(c);
+      int rc = u_ctrl(c, 0x40, 0xF2, (uint16_t)(nsec0 | 0x8000), (uint16_t)(nslots0 << 8), NULL, 0);
+      if (!rc) rc = queue_bcs_submit_bb_pokes(c, c->bcs_mega_bb[msl].va);
+      if (!rc) rc = u_bulk(c, 0x81, rdst0, (int)wire0, 15000);
+      if (u_finish(c, rc, 15000) != 0) {
+        fprintf(stderr, "b70_native: bcs_d2h_mega chunk0 failed! BCS_HEAD=%#x CCS_HEAD=%#x\n",
+                mmio_rd(c, BCS0 + 0x34), mmio_rd(c, CCS0 + 0x34));
+        return -2;
+      }
+      if (rdst0 != dst + pos) memcpy(dst + pos, c->bulk_stage, sz0);
+      c->bcs_h2d_bank_seq[0] = 0;
+      c->bcs_h2d_bank_seq[1] = 0;
+      c->bcs_mega_seq[msl] = c->bcs_seq;
+      c->bcs_mega_slot = msl ^ 1;
+
+      for (size_t i = 1; i < n_ch; ++i) {
+        size_t off = pos + i * SRAM_FULL;
+        size_t sz  = (len - off < SRAM_FULL) ? (len - off) : SRAM_FULL;
+        size_t wire = (sz + 511ULL) & ~511ULL;
+        if (wire == 0) wire = 512;
+        uint16_t nsec = (uint16_t)(wire / 512ULL);
+        uint16_t nslots = (uint16_t)((wire + SRAM_SLOT_SZ - 1ULL) / SRAM_SLOT_SZ);
+        uint8_t *rdst = (wire == sz) ? (dst + off) : c->bulk_stage;
+        u_begin(c);
+        rc = u_ctrl(c, 0x40, 0xF2, (uint16_t)(nsec | 0x8000), (uint16_t)(nslots << 8), NULL, 0);
+        if (!rc) rc = u_poke(c, BAR2 + c->h2d_sem_vram + 16u, base_sem + (uint32_t)i);
+        if (!rc) rc = u_bulk(c, 0x81, rdst, (int)wire, 15000);
+        if (u_finish(c, rc, 15000) != 0) {
+          fprintf(stderr, "b70_native: bcs_d2h_mega failed at i=%zu! BCS_HEAD=%#x CCS_HEAD=%#x\n",
+                  i, mmio_rd(c, BCS0 + 0x34), mmio_rd(c, CCS0 + 0x34));
+          return -2;
+        }
+        if (rdst != dst + off) memcpy(dst + off, c->bulk_stage, sz);
+      }
+      pos += n_ch * SRAM_FULL;
+      if (pos > len) pos = len;
+      if (pos < len) {
+        if (wait_bcs_seq(c, c->bcs_seq, 15.0) < 0) return -5;
+      }
+    }
+    return 0;
+  }
+
+  for (int b = 0; b < 2; ++b) {
     if (c->bcs_h2d_bank_seq[b] != 0) {
       if (wait_bcs_seq(c, c->bcs_h2d_bank_seq[b], 15.0) < 0) return -3;
       c->bcs_h2d_bank_seq[b] = 0;
     }
   }
-  uint8_t *dst = (uint8_t *)host_dst;
   size_t pos = 0;
   while (pos < len) {
     size_t sz = (len - pos < SRAM_FULL) ? (len - pos) : SRAM_FULL;
@@ -2857,7 +3387,7 @@ int b70_bcs_d2h(B70Ctx *c, uint64_t src_va, void *host_dst, size_t len, uint32_t
     }
     if (!rc) rc = queue_bcs_submit_bb_pokes(c, c->bcs_d2h_bb[use_w].va);
     uint8_t *rdst = (wire == sz) ? (dst + pos) : c->bulk_stage;
-    if (!rc) rc = u_drain(c, 6000);
+    if (!rc && !no_drain) rc = u_drain(c, 6000);
     if (!rc) rc = u_bulk(c, 0x81, rdst, (int)wire, 15000);
     if (u_finish(c, rc, 15000) != 0) {
       fprintf(stderr, "b70_native: bcs_d2h bulk IN failed at pos=%zu! BCS_HEAD=%#x BCS_TAIL=%#x BCS_IPEHR=%#x CCS_HEAD=%#x\n",

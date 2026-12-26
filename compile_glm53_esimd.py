@@ -5,8 +5,9 @@ and strictly assert grf_count=128, ZERO spills, ZERO scratch, ZERO SLM for every
 import concurrent.futures, os, re, struct, subprocess, sys
 from pathlib import Path
 
-SRC_LOCAL = Path("/home/sero/Projects/glm53-flash-b70-usb/b70_glm53_esimd.cpp")
-OUT_DIR   = Path("/home/sero/Projects/glm53-flash-b70-usb/esimd_bins")
+ROOT = Path(__file__).resolve().parent
+SRC_LOCAL = ROOT / "b70_glm53_esimd.cpp"
+OUT_DIR   = ROOT / "esimd_bins"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 KERNELS = [
@@ -48,9 +49,11 @@ KERNELS = [
     "EsimdF16GemvM1",
     "EsimdMlaHeadGemm32x32",
     "EsimdKdaDeltaPrefill4",
+    "EsimdKdaDeltaPrefill4F16",
     "EsimdKdaDeltaPrefill8",
     "EsimdDsaIdxScoreDpas16x16",
     "EsimdDsaIdxScoreDpas32x16",
+    "EsimdDsaIdxScoreDpas32x16U16",
     "EsimdMlaScoreDpas64x16",
     "EsimdMlaValueDpas64x16",
     "EsimdMlaScoreQ8Dpas64x16",
@@ -64,6 +67,17 @@ KERNELS = [
     "EsimdVnniFoldK",
     "EsimdGemmVnniDirect32x32",
     "EsimdGemmVnniDirect32x32F16",
+    "EsimdMlaScoreQ8Dpas64x16F16",
+    "EsimdQuantK3ToQ2",
+    "EsimdQuantK3ToQ1",
+    "EsimdMoeQ2GuM1",
+    "EsimdMoeQ2DownM1",
+    "EsimdMoeQ2GuMB4",
+    "EsimdMoeQ2DownMB4",
+    "EsimdMoeQ1GuM1",
+    "EsimdMoeQ1DownM1",
+    "EsimdMoeQ1GuMB4",
+    "EsimdMoeQ1DownMB4",
 ]
 
 def extract_zebin(so_bytes: bytes, kname: str) -> bytes:
@@ -141,6 +155,10 @@ printf "%s\\n" {klist} | xargs -P 12 -I{{}} bash -c "compile_one {{}} || exit 25
     r = subprocess.run(["ssh", "-o", "BatchMode=yes", "sero-omarchy", cmd], capture_output=True, text=True)
     if r.returncode != 0:
         print("COMPILE FAILED:\n", r.stdout, r.stderr)
+        sys.exit(1)
+    comb = (r.stdout or "") + "\n" + (r.stderr or "")
+    if re.search(r"spill\s+memory|register\s+spill", comb, re.I):
+        print("COMPILE SPILL DETECTED (HARD FAIL — VC spills hang b70_native!):\n", comb)
         sys.exit(1)
 
     # Extract ZEBin ELFs remotely and copy back compact .bin files

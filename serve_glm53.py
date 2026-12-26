@@ -46,6 +46,17 @@ class Glm53Stats(ctypes.Structure):
         ("ms_mtp_rollback", ctypes.c_double),
         ("pf_hits",         ctypes.c_uint64),
         ("b70_promos",      ctypes.c_uint64),
+        ("bytes_t1_vram",   ctypes.c_uint64),
+        ("bytes_t2_metal",  ctypes.c_uint64),
+        ("bytes_t25_ubc",   ctypes.c_uint64),
+        ("bytes_t3_nvme",   ctypes.c_uint64),
+        ("bytes_usb_h2d",   ctypes.c_uint64),
+        ("bytes_usb_d2h",   ctypes.c_uint64),
+        ("ubc_hits",        ctypes.c_uint64),
+        ("nvme_cold_reads", ctypes.c_uint64),
+        ("b70_demotions",   ctypes.c_uint64),
+        ("ms_ubc",          ctypes.c_double),
+        ("ms_t3_nvme",      ctypes.c_double),
     ]
 
 
@@ -247,6 +258,14 @@ class EngineServer:
             ctypes.POINTER(ctypes.c_int),
         ]
         L.g53_step_multi.restype = ctypes.c_int
+        L.g53_step_multi_spec.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ]
+        L.g53_step_multi_spec.restype = ctypes.c_int
         L.g53_teacher_force_logprobs.argtypes = [
             ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int,
             ctypes.POINTER(ctypes.c_int), ctypes.c_int,
@@ -274,6 +293,32 @@ class EngineServer:
         L.g53_pending_b70_restore.argtypes = [ctypes.c_void_p]
         L.g53_pending_b70_restore.restype  = ctypes.c_int
         L.g53_set_s9_knobs.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        L.g53_set_self_spec_knobs.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_int,
+        ]
+        L.g53_set_s22_knobs.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        L.g53_set_s22b_knobs.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        L.g53_set_ubc_split.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.g53_set_s25_knobs.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float]
+        L.g53_set_s26_knobs.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        L.g53_set_s28_knobs.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ]
+        L.g53_set_s29_knobs.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_int,
+        ]
+        L.g53_set_s32b_knobs.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_int,
+        ]
+        L.g53_set_p2_skip_metal_k.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.g53_set_s33_knobs.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float]
+        L.g53_set_s34_knobs.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        L.g53_set_s35_knobs.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_int]
+        L.g53_set_s37_knobs.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        L.g53_adaptive_z_cnt.argtypes = [ctypes.c_void_p]
+        L.g53_adaptive_z_cnt.restype  = ctypes.c_int
         L.g53_get_routing_counts.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64)]
         L.g53_get_stats.argtypes   = [ctypes.c_void_p, ctypes.POINTER(Glm53Stats)]
         L.g53_reset_stats.argtypes = [ctypes.c_void_p]
@@ -574,11 +619,20 @@ class EngineServer:
                 c_topps = (ctypes.c_float * M)(*[a.req.top_p for a in active])
                 c_topks = (ctypes.c_int * M)(*[a.req.top_k for a in active])
                 c_rngs  = (ctypes.c_uint64 * M)(*[a.rng for a in active])
-                c_out   = (ctypes.c_int * M)()
-
-                rc = self.lib.g53_step_multi(
-                    self.eng, M, c_slots, c_toks, c_temps, c_topps, c_topks, c_rngs, c_out
-                )
+                if (not self.has_mtp) and M >= 2:
+                    c_rem  = (ctypes.c_int * M)(*[max(1, min(a.req.max_tokens - len(a.req.out_ids), self.slot_kv_cap - 2 - a.pos)) for a in active])
+                    c_outm = (ctypes.c_int * (M * 32))()
+                    c_nacc = (ctypes.c_int * M)()
+                    rc = self.lib.g53_step_multi_spec(
+                        self.eng, M, c_slots, c_toks, c_rem, c_temps, c_topps, c_topks, c_rngs, c_outm, c_nacc
+                    )
+                    used_multi_spec = True
+                else:
+                    c_out = (ctypes.c_int * M)()
+                    rc = self.lib.g53_step_multi(
+                        self.eng, M, c_slots, c_toks, c_temps, c_topps, c_topks, c_rngs, c_out
+                    )
+                    used_multi_spec = False
             if rc != 0:
                 for a in active:
                     self._finish_req(a.req, error="g53_step_multi failed")
@@ -587,19 +641,24 @@ class EngineServer:
 
             still_active = []
             for idx, a in enumerate(active):
-                tid = int(c_out[idx])
                 a.rng = int(c_rngs[idx])
-                a.cur_tok = tid
-                a.pos += 1
-                a.req.out_ids.append(tid)
-                if tid in EOS_IDS or a.req.cancelled:
-                    self._finish_req(a.req, finish_reason="stop")
-                else:
+                toks_got = [int(c_outm[idx * 32 + j]) for j in range(int(c_nacc[idx]))] if used_multi_spec else [int(c_out[idx])]
+                finished = False
+                for tid in toks_got:
+                    a.cur_tok = tid
+                    a.pos += 1
+                    a.req.out_ids.append(tid)
+                    if tid in EOS_IDS or a.req.cancelled:
+                        self._finish_req(a.req, finish_reason="stop")
+                        finished = True
+                        break
                     a.req.push_tok(tid)
                     if len(a.req.out_ids) >= a.req.max_tokens or a.pos >= self.slot_kv_cap - 1:
                         self._finish_req(a.req, finish_reason="length")
-                    else:
-                        still_active.append(a)
+                        finished = True
+                        break
+                if not finished:
+                    still_active.append(a)
             active = still_active
 
     def teacher_force(self, token_ids: List[int], start_len: int, want_ids: List[int]):
@@ -734,11 +793,13 @@ async def tune_ep(request: Request):
         int(body.get("amx_pct", -1)),
         int(body.get("use_x4", -1)),
     )
-    if any(k in body for k in ("mtp_conf", "mtp_cum_conf", "pf_ahead_max", "rec_kda")):
+    if any(k in body for k in ("mtp_conf", "mtp_conf_thresh", "mtp_cum_conf", "mtp_cum_conf_thresh", "pf_ahead_max", "rec_kda")):
+        mc = body.get("mtp_conf", body.get("mtp_conf_thresh", -1.0))
+        mcc = body.get("mtp_cum_conf", body.get("mtp_cum_conf_thresh", -1.0))
         srv.lib.g53_set_decode_knobs(
             srv.eng,
-            ctypes.c_float(float(body.get("mtp_conf", -1.0))),
-            ctypes.c_float(float(body.get("mtp_cum_conf", -1.0))),
+            ctypes.c_float(float(mc)),
+            ctypes.c_float(float(mcc)),
             int(body.get("pf_ahead_max", -1)),
             int(body.get("rec_kda", -1)),
         )
@@ -761,6 +822,96 @@ async def tune_ep(request: Request):
             int(body.get("promo_chunk_mb", -1)),
             int(body.get("defer_restore", -1)),
         )
+    if any(k in body for k in ("self_spec_k", "self_spec_mode", "self_spec_conf", "self_spec_cum", "self_spec_prefetch", "self_spec_pf_batch")):
+        srv.lib.g53_set_self_spec_knobs(
+            srv.eng,
+            int(body.get("self_spec_k", -1)),
+            int(body.get("self_spec_mode", -1)),
+            ctypes.c_float(float(body.get("self_spec_conf", -1.0))),
+            ctypes.c_float(float(body.get("self_spec_cum", -1.0))),
+            int(body.get("self_spec_prefetch", -1)),
+            int(body.get("self_spec_pf_batch", -1)),
+        )
+    if any(k in body for k in ("ubc_bypass_cold", "oracle_wave", "oracle_ahead")):
+        srv.lib.g53_set_s22_knobs(
+            srv.eng,
+            int(body.get("ubc_bypass_cold", -1)),
+            int(body.get("oracle_wave", -1)),
+            int(body.get("oracle_ahead", -1)),
+        )
+    if any(k in body for k in ("nvme_split", "spec_cooldown")):
+        srv.lib.g53_set_s22b_knobs(
+            srv.eng,
+            int(body.get("nvme_split", -1)),
+            int(body.get("spec_cooldown", -1)),
+        )
+    if "ubc_split" in body:
+        srv.lib.g53_set_ubc_split(srv.eng, int(body["ubc_split"]))
+    if any(k in body for k in ("self_spec_drift", "self_spec_k1_min")):
+        srv.lib.g53_set_s25_knobs(
+            srv.eng,
+            ctypes.c_float(float(body.get("self_spec_drift", -1.0))),
+            ctypes.c_float(float(body.get("self_spec_k1_min", -1.0))),
+        )
+    if any(k in body for k in ("oracle_verify_wave", "oracle_hi_ml", "s26_multi_wave")):
+        srv.lib.g53_set_s26_knobs(
+            srv.eng,
+            int(body.get("oracle_verify_wave", -1)),
+            int(body.get("oracle_hi_ml", -1)),
+            int(body.get("s26_multi_wave", -1)),
+        )
+    if any(k in body for k in ("multi_spec_k", "multi_spec_mode", "multi_spec_conf", "multi_spec_cum", "multi_spec_k1_min", "promo_hyst")):
+        srv.lib.g53_set_s28_knobs(
+            srv.eng,
+            int(body.get("multi_spec_k", -1)),
+            int(body.get("multi_spec_mode", -1)),
+            ctypes.c_float(float(body.get("multi_spec_conf", -1.0))),
+            ctypes.c_float(float(body.get("multi_spec_cum", -1.0))),
+            ctypes.c_float(float(body.get("multi_spec_k1_min", -1.0))),
+            ctypes.c_float(float(body.get("promo_hyst", -1.0))),
+        )
+    if any(k in body for k in ("decode_tier_policy", "decode_renorm_cap", "decode_use_ubc", "decode_min_res_k")):
+        srv.lib.g53_set_s29_knobs(
+            srv.eng,
+            int(body.get("decode_tier_policy", -1)),
+            ctypes.c_float(float(body.get("decode_renorm_cap", -1.0))),
+            int(body.get("decode_use_ubc", -1)),
+            int(body.get("decode_min_res_k", -1)),
+        )
+    if any(k in body for k in ("decode_min_res_bnd", "decode_min_res_w", "decode_min_res_wbnd", "bg_filler_mode")):
+        srv.lib.g53_set_s32b_knobs(
+            srv.eng,
+            int(body.get("decode_min_res_bnd", -2)),
+            ctypes.c_float(float(body.get("decode_min_res_w", -1.0))),
+            ctypes.c_float(float(body.get("decode_min_res_wbnd", -2.0))),
+            int(body.get("bg_filler_mode", -2)),
+        )
+    if "p2_skip_metal_k" in body:
+        srv.lib.g53_set_p2_skip_metal_k(srv.eng, int(body["p2_skip_metal_k"]))
+    if any(k in body for k in ("zero_usb_mode", "z_b70_dm", "decode_min_res_m0", "p2_skip_metal_w")):
+        srv.lib.g53_set_s33_knobs(
+            srv.eng,
+            int(body.get("zero_usb_mode", -1)),
+            int(body.get("z_b70_dm", -1)),
+            int(body.get("decode_min_res_m0", -1)),
+            ctypes.c_float(float(body.get("p2_skip_metal_w", -1.0))),
+        )
+    if "q2_adm_per_step" in body:
+        srv.lib.g53_set_s34_knobs(srv.eng, int(body.get("dyn_promo", -1)), int(body["q2_adm_per_step"]))
+    if any(k in body for k in ("adaptive_z_thresh", "adaptive_z_hyst", "use_rec_hyb_b")):
+        srv.lib.g53_set_s35_knobs(
+            srv.eng,
+            ctypes.c_float(float(body.get("adaptive_z_thresh", -1.0))),
+            ctypes.c_float(float(body.get("adaptive_z_hyst", -1.0))),
+            int(body.get("use_rec_hyb_b", -1)),
+        )
+    if any(k in body for k in ("moe_mb4_p", "sh_mb4_p", "p6_promo_kb")):
+        srv.lib.g53_set_s37_knobs(
+            srv.eng,
+            int(body.get("moe_mb4_p", -1)),
+            int(body.get("sh_mb4_p", -1)),
+            int(body.get("p6_promo_kb", -1)),
+        )
     return {"ok": True, "mtp_k": srv.mtp_k}
 
 
@@ -777,6 +928,14 @@ def health():
     st = Glm53Stats()
     srv.lib.g53_get_stats(srv.eng, ctypes.byref(st))
     tot = max(1, st.b70_hits + st.ram_hits + st.nvme_misses)
+    wall_s = max((st.ms_total + st.ms_mtp_draft) / 1000.0, 1e-9)
+    t1_s = max((st.ms_b70_attn + st.ms_b70_moe + st.ms_lmhead + (0.0 if srv.has_mtp else st.ms_mtp_draft)) / 1000.0, 1e-9)
+    t2_s = max(st.ms_metal_gpu / 1000.0, 1e-9)
+    ubc_s = max(st.ms_ubc / 1000.0, 1e-9)
+    nvme_s = max(st.ms_t3_nvme / 1000.0, 1e-9)
+    usb_s = max(st.ms_usb / 1000.0, 1e-9)
+    agg_model_b = st.bytes_t1_vram + st.bytes_t2_metal
+    agg_all_b = agg_model_b + st.bytes_t25_ubc + st.bytes_t3_nvme + st.bytes_usb_h2d + st.bytes_usb_d2h
     return {
         "status": "ok",
         "model": MODEL_ID,
@@ -792,9 +951,30 @@ def health():
         "b70_hit_pct": round(100.0 * st.b70_hits / tot, 2),
         "ram_hit_pct": round(100.0 * st.ram_hits / tot, 2),
         "nvme_miss_pct": round(100.0 * st.nvme_misses / tot, 2),
+        "ubc_hits": st.ubc_hits,
+        "nvme_cold_reads": st.nvme_cold_reads,
         "pf_hits": st.pf_hits,
         "b70_promos": st.b70_promos,
+        "b70_demotions": st.b70_demotions,
+        "adaptive_z_cnt": srv.lib.g53_adaptive_z_cnt(srv.eng),
         "pending_b70_restore": srv.lib.g53_pending_b70_restore(srv.eng),
+        "bw": {
+            "agg_effective_model_gbs": round(agg_model_b / wall_s / 1e9, 2) if st.ms_total > 0 else 0.0,
+            "agg_all_tiers_gbs": round(agg_all_b / wall_s / 1e9, 2) if st.ms_total > 0 else 0.0,
+            "t1_vram_compute_gbs": round(st.bytes_t1_vram / t1_s / 1e9, 2) if st.bytes_t1_vram > 0 else 0.0,
+            "t1_vram_wall_gbs": round(st.bytes_t1_vram / wall_s / 1e9, 2) if st.ms_total > 0 else 0.0,
+            "t2_metal_compute_gbs": round(st.bytes_t2_metal / t2_s / 1e9, 2) if st.bytes_t2_metal > 0 else 0.0,
+            "t2_metal_wall_gbs": round(st.bytes_t2_metal / wall_s / 1e9, 2) if st.ms_total > 0 else 0.0,
+            "t25_ubc_to_ram_gbs": round(st.bytes_t25_ubc / ubc_s / 1e9, 2) if st.ms_ubc > 0 else 0.0,
+            "t3_nvme_to_ram_gbs": round(st.bytes_t3_nvme / nvme_s / 1e9, 2) if st.ms_t3_nvme > 0 else 0.0,
+            "usb4_total_wall_mbs": round((st.bytes_usb_h2d + st.bytes_usb_d2h) / wall_s / 1e6, 2) if st.ms_total > 0 else 0.0,
+            "usb4_h2d_mb": round(st.bytes_usb_h2d / 1e6, 2),
+            "usb4_d2h_mb": round(st.bytes_usb_d2h / 1e6, 2),
+            "t1_vram_gb": round(st.bytes_t1_vram / 1e9, 3),
+            "t2_metal_gb": round(st.bytes_t2_metal / 1e9, 3),
+            "t25_ubc_gb": round(st.bytes_t25_ubc / 1e9, 3),
+            "t3_nvme_gb": round(st.bytes_t3_nvme / 1e9, 3),
+        },
         "ms": {
             "total": round(st.ms_total, 1),
             "b70_attn": round(st.ms_b70_attn, 1),
@@ -803,6 +983,8 @@ def health():
             "metal_gpu": round(st.ms_metal_gpu, 1),
             "amx": round(st.ms_amx, 1),
             "nvme": round(st.ms_nvme, 1),
+            "ubc": round(st.ms_ubc, 1),
+            "t3_nvme": round(st.ms_t3_nvme, 1),
             "lmhead": round(st.ms_lmhead, 1),
             "usb": round(st.ms_usb, 1),
             "mtp_draft": round(st.ms_mtp_draft, 1),
@@ -1137,7 +1319,7 @@ def main():
     ap.add_argument("--model-dir", default="/Users/sero/models/glm53-flash-exl3-3.05bpw")
     ap.add_argument("--b70-dir", default="/Users/sero/b70-glm53")
     ap.add_argument("--b70-experts", type=int, default=-1)
-    ap.add_argument("--ram-slots", type=int, default=880)
+    ap.add_argument("--ram-slots", type=int, default=960)
     ap.add_argument("--max-ctx", type=int, default=131072)
     ap.add_argument("--mtp-k", type=int, default=4)
     ap.add_argument("--reasoning-effort", default="low", choices=["low", "high", "max"])
